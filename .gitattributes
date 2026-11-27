@@ -1,0 +1,2 @@
+# Python files are LF on every platform (the tests check it).
+*.py text eol=lf
