@@ -11,7 +11,7 @@
 # carries it into the graph; every branch reads the Dot. sync() creates the
 # Input node and feeds the Dot from it, or feeds the Dot from the stand-in again
 # and deletes the Input node. It runs from knobChanged with nuke.tcl inside the
-# group, so no Python Node objects are created. Input numbers stay gap free in
+# group. Input numbers stay gap free in
 # the order above: Source 0, Mask 1, then the chosen ones from 2.
 #
 # An Input node that is not connected has a 1 px wide bounding box, so
@@ -95,7 +95,7 @@ def sync(group):
 
 def update_note(group, nums=None):
     """Warn in the `inputsNote` knob about chosen inputs that have nothing connected (read with TCL from the
-    group's own input list: no Python Node objects)."""
+    group's own input list)."""
     if "inputsNote" not in group.knobs():
         return
     if nums is None:

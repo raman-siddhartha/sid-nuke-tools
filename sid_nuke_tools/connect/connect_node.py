@@ -650,7 +650,7 @@ def base_of(connect):
 
 def backdrop_around(nodes, label):
     # A Backdrop behind `nodes` with the label on top: 30 px each side, room above for the label.
-    # Made with TCL so it creates no Python Node object.
+    # Made with TCL.
     left = min(x.xpos() for x in nodes)
     top = min(x.ypos() for x in nodes)
     right = max(x.xpos() + x.screenWidth() for x in nodes)
@@ -1257,7 +1257,7 @@ FAV_STORE = 'Connect_Favourites'    # the node that holds this script's favourit
 def _fav_store():
     # The store node of the open script, or None before the first favourite is added. Found by its
     # name, else by its favourites knob (a store that was renamed), so a second one is never made
-    # while one exists. The scan is TCL, so it makes no Python node objects.
+    # while one exists. The scan is done in TCL.
     node = nuke.toNode(FAV_STORE)
     if node is not None and 'favourites' in node.knobs():
         return node
