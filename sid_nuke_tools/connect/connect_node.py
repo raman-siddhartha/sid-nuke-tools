@@ -117,6 +117,19 @@ else:
         n.setInput(0, target)
 """
 
+# Typing in the Name field renames the whole group (the parent and all its children).
+RENAME = """
+if k == 'connectRename':
+    try:
+        import connect_node
+        connect_node.rename_group(n)
+    except ImportError:
+        pass
+    except Exception:
+        import traceback
+        traceback.print_exc()
+"""
+
 # A pasted parent that is a copy becomes a child; a parent that arrives takes its waiting children.
 # Errors are printed to the Script Editor, not swallowed.
 SETTLE = """
@@ -163,7 +176,7 @@ except Exception:
     k = ''
 have = n.knobs()
 if k not in ('xpos', 'ypos', 'selected') and 'connectRole' in have and 'connectUUID' in have:
-""" + textwrap.indent(RESOLVE + SETTLE + DISPLAY, '    ')
+""" + textwrap.indent(RENAME + RESOLVE + SETTLE + DISPLAY, '    ')
 
 # updateUI refreshes the display (and gives settle_parent a second chance): it runs often and must
 # stay cheap, which the once-per-node marker in settle_parent guarantees.
@@ -248,8 +261,10 @@ def is_dummy(node):
 
 
 def jump(target):
-    for x in nuke.allNodes():
-        x.setSelected(False)
+    # Selects only the target and centres on it. Select all, then invert, clears the selection without
+    # touching the nodes one by one.
+    nuke.selectAll()
+    nuke.invertSelection()
     target.setSelected(True)
     nuke.zoom(nuke.zoom(), [target.xpos() + target.screenWidth() / 2, target.ypos() + target.screenHeight() / 2])
 
@@ -645,6 +660,59 @@ def backdrop_around(nodes, label):
              % (left - 30, top - 70, right - left + 60, bottom - top + 100, text))
 
 
+def clean_name(text):
+    # A node name from what was typed: letters, digits and underscores, anything else becomes an underscore.
+    text = re.sub(r'[^A-Za-z0-9_]+', '_', (text or '').strip()).strip('_')
+    return '_' + text if text[:1].isdigit() else text
+
+
+def rename_knob(value):
+    # The Name field. Typing a name there renames the node's whole group (see rename_group).
+    knob = nuke.String_Knob('connectRename', 'Name')
+    knob.setValue(value)
+    knob.setTooltip('Renames this node and the rest of its group: the parent and all its children.')
+    return knob
+
+
+@undoable('Rename Connect group')
+def rename_group(node):
+    # Runs from the Name field of any node of a group. The parent becomes <name>_parent (a dummy is just
+    # <name>) and the children <name>_child, <name>_child1 ...; every node keeps its wiring, and the
+    # children are told the parent's new name. An empty name, or the same one, only restores the field.
+    if 'connectRename' not in node.knobs():
+        return
+    typed = node['connectRename'].value()
+    new = clean_name(typed)
+    uid = uuid_of(node)
+    members = [x for x in all_connects(group_of(node)) if uuid_of(x) == uid] if uid else [node]
+    parent = next((x for x in members if not is_child_node(x)), None)
+    kids = sorted([x for x in members if is_child_node(x)], key=lambda k: _natural(k.name()))
+    base = base_of(parent if parent is not None else node)
+    if not new or new == base:
+        if typed != base:
+            node['connectRename'].setValue(base)
+        return
+    ordered = ([parent] if parent is not None else []) + kids
+    for x in ordered:
+        if 'connectBase' in x.knobs():
+            x['connectBase'].setValue(new)
+    for x in ordered:
+        if is_child_node(x):
+            title = title_for(new, 'child')
+        else:
+            title = new if is_dummy(x) else title_for(new, 'parent')
+        if 'connectTitle' in x.knobs():
+            x['connectTitle'].setValue(title)
+        if x.name() != title:
+            x.setName(free_name(title))
+    if parent is not None:
+        for kid in kids:
+            kid['connectNode'].setValue(parent.name())
+    for x in ordered:
+        if 'connectRename' in x.knobs() and x['connectRename'].value() != new:
+            x['connectRename'].setValue(new)
+
+
 @undoable('Connect node')
 def make_node(dummy=False, source=None, pos=None, base=None):
     # The dummy is the same node in a different colour. Point it at anything,
@@ -689,7 +757,11 @@ def make_node(dummy=False, source=None, pos=None, base=None):
 
     n.addKnob(nuke.Tab_Knob('User'))
     # Saved with the node: it is what re-wires a pasted or loaded node.
-    n.addKnob(nuke.String_Knob('connectNode', 'Connect Node'))
+    # Connect Node is what re-wires a pasted node, so it stays but is hidden: editing it would disconnect.
+    target_knob = nuke.String_Knob('connectNode', 'Connect Node')
+    target_knob.setFlag(nuke.INVISIBLE)
+    n.addKnob(target_knob)
+    n.addKnob(rename_knob(base or name))
     n.addKnob(nuke.Text_Knob('parentInfo', 'Connected To', 'Nothing'))
 
     title_knob = nuke.String_Knob('connectTitle', 'Title')
@@ -700,8 +772,8 @@ def make_node(dummy=False, source=None, pos=None, base=None):
     base_knob = nuke.String_Knob('connectBase', 'Base Name')
     base_knob.setFlag(nuke.INVISIBLE)
     n.addKnob(base_knob)
-    if base:
-        base_knob.setValue(base)
+    if base or dummy:
+        base_knob.setValue(base or name)    # a dummy's name is the base its children are named after
 
     marker = nuke.Boolean_Knob('isDummy', 'is dummy')
     marker.setValue(dummy)
@@ -977,9 +1049,11 @@ def list_broken():
     list_all(broken_only=True)
 
 
-def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, gap=TIDY_GAP):
+def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, gap=TIDY_GAP, mirror='Off'):
     # The layout maths of Tidy, with no Nuke in it. rects = [(x, y, width, height), ...]; returns the
     # new (x, y) of each, in the same order.
+    #   mirror: Horizontal flips left and right, Vertical flips top and bottom, Both does both. It is
+    #   done first, in place: the selection's box stays where it is and every node keeps its own size.
     #   h_align: Top / Centre / Bottom puts the nodes on one horizontal line (same Y).
     #   v_align: Left / Centre / Right puts them on one vertical line (same X).
     #   h_space / v_space: 0 leaves that axis alone; above 0 every gap between neighbouring nodes along
@@ -993,6 +1067,15 @@ def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, ga
     height = [float(r[3]) for r in rects]
     if n == 0:
         return []
+
+    if mirror in ('Horizontal', 'Both'):
+        flip = min(q[0] for q in pos) + max(pos[i][0] + width[i] for i in range(n))
+        for i in range(n):
+            pos[i][0] = flip - pos[i][0] - width[i]
+    if mirror in ('Vertical', 'Both'):
+        flip = min(q[1] for q in pos) + max(pos[i][1] + height[i] for i in range(n))
+        for i in range(n):
+            pos[i][1] = flip - pos[i][1] - height[i]
 
     if h_align == 'Top':
         top = min(q[1] for q in pos)
@@ -1070,6 +1153,8 @@ def tidy():
         knob.setValue(0)
         knob.setTooltip('The exact gap between neighbouring nodes, in graph units. 0 leaves the spacing alone. '
                         'The group stays centred where it was, so the first and last node move.')
+    mirror = nuke.Enumeration_Knob('mirror', 'Mirror (in place)', ['Off', 'Horizontal', 'Vertical', 'Both'])
+    mirror.setTooltip('Flips the layout of the selected nodes left-right and / or top-bottom, where it is.')
     wrap = nuke.Boolean_Knob('wrap', 'Wrap in Backdrop')
     wrap.setValue(False)
     wrap.setFlag(nuke.STARTLINE)
@@ -1084,12 +1169,12 @@ def tidy():
         # Every change to an align or spacing knob lays the nodes out again from where they started,
         # so the graph follows the sliders while the dialog is open.
         def knobChanged(self, knob):
-            if knob.name() in ('hAlign', 'vAlign', 'hSpace', 'vSpace'):
+            if knob.name() in ('hAlign', 'vAlign', 'hSpace', 'vSpace', 'mirror'):
                 place(tidy_positions(rects, h_align.value(), v_align.value(),
-                                     round(h_space.value()), round(v_space.value())))
+                                     round(h_space.value()), round(v_space.value()), mirror=mirror.value()))
 
     panel = TidyPanel('Tidy %d selected node(s)' % len(nodes))
-    for knob in (h_align, v_align, h_space, v_space, wrap, label):
+    for knob in (h_align, v_align, h_space, v_space, mirror, wrap, label):
         panel.addKnob(knob)
     if not panel.showModalDialog():
         place([(r[0], r[1]) for r in rects])
@@ -1166,24 +1251,52 @@ def pick_favourite():
         point_at(n, nodes[names.index(panel.value('Favourite'))])
 
 
-def _fav_file():
-    import os
-    return os.path.join(os.path.expanduser('~'), '.nuke', 'sid_favourites.json')
+FAV_STORE = 'Connect_Favourites'    # the node that holds this script's favourites, with its Backdrop
 
 
-def fav_load():
-    # Saved favourites in ~/.nuke/sid_favourites.json, as {'name', 'uuid', 'role'} dicts. A Connect
-    # node is kept with its UUID and role (parent / dummy / child); every child is its own entry, so
-    # two children of one parent are two favourites. A parent or dummy is found again by UUID if it
-    # is renamed. Any other node, and every entry from before UUIDs (a plain name string), is found by name.
+def _fav_store():
+    # The store node of the open script, or None before the first favourite is added. Found by its
+    # name, else by its favourites knob (a store that was renamed), so a second one is never made
+    # while one exists. The scan is TCL, so it makes no Python node objects.
+    node = nuke.toNode(FAV_STORE)
+    if node is not None and 'favourites' in node.knobs():
+        return node
+    name = nuke.tcl('set r {}; foreach n [nodes] {if {[lsearch [knobs $n] favourites] >= 0} '
+                    '{set r [value $n.name]; break}}; set r')
+    return nuke.toNode(name) if name else None
+
+
+def _make_fav_store():
+    # A plain NoOp above everything else in the script, with a Backdrop named for it. The favourites
+    # are one hidden text knob on it, so they are saved, copied and undone with the script itself.
+    # `inputs 0` stops Nuke wiring a new node to whatever is selected; its input is hidden.
+    # The top left of the existing nodes (a node that was never placed has a huge position: ignored).
+    corner = nuke.tcl('set xs {}; set ys {}; foreach n [nodes] {set x [value $n.xpos]; set y [value $n.ypos]; '
+                      'if {abs($x) < 1000000 && abs($y) < 1000000} {lappend xs $x; lappend ys $y}}; '
+                      'list [lindex [lsort -real $xs] 0] [lindex [lsort -real $ys] 0]').split()
+    try:
+        x, y = int(float(corner[0])), int(float(corner[1])) - 250
+    except (ValueError, IndexError):
+        x, y = 0, -250
+    name = free_name(FAV_STORE)       # another node may already have the name
+    nuke.tcl('NoOp {inputs 0 hide_input true name %s xpos %d ypos %d tile_color 0x555555ff note_font_size %d selected false '
+             'label "Connect favourites\\nStored here, do not delete" addUserKnob {1 favourites +INVISIBLE}}'
+             % (name, x, y, LABEL_SIZE))
+    node = nuke.toNode(name)
+    backdrop_around([node], 'Connect Favourites')
+    return node
+
+
+def _fav_read(store):
+    # The favourites saved in the store node as {'name', 'uuid', 'role'} dicts, or None when its text
+    # cannot be read (so a failed read is never mistaken for "no favourites").
     import json
     try:
-        with open(_fav_file()) as fh:
-            raw = json.load(fh)
-    except (IOError, OSError, ValueError):
-        return []
+        raw = json.loads(store['favourites'].value() or '[]')
+    except ValueError:
+        return None
     if not isinstance(raw, list):
-        return []
+        return None
     out = []
     for item in raw:
         if isinstance(item, dict) and item.get('name'):
@@ -1194,16 +1307,35 @@ def fav_load():
     return out
 
 
+def fav_load():
+    # The favourites of this script, from the store node. A Connect node is kept with its UUID and
+    # role (parent / dummy / child); every child is its own entry, so two children of one parent are
+    # two favourites. A parent or dummy is found again by UUID if it is renamed. Any other node, and
+    # every entry from before UUIDs (a plain name string), is found by name.
+    store = _fav_store()
+    return (_fav_read(store) or []) if store is not None else []
+
+
+@undoable('Favourites')
 def fav_save(entries):
-    # Returns True when saved. A folder that cannot be written gives a message, not a traceback.
+    # Writes the favourites into the store node (made, with its Backdrop, the first time).
     import json
-    try:
-        with open(_fav_file(), 'w') as fh:
-            json.dump(entries, fh, indent=1)
-    except (IOError, OSError) as err:
-        nuke.message('Could not save the favourites: %s' % err)
-        return False
+    store = _fav_store()
+    if store is None:
+        store = _make_fav_store()
+    store['favourites'].setValue(json.dumps(entries))
     return True
+
+
+def fav_remove(entry):
+    # Takes one favourite out of the store node. If the node is missing or its text cannot be read, nothing
+    # is written (an empty list would wipe every favourite) and the user is told. Returns True when removed.
+    store = _fav_store()
+    entries = _fav_read(store) if store is not None else None
+    if entries is None:
+        nuke.message('The Connect_Favourites node was not found or could not be read, so nothing was removed.')
+        return False
+    return fav_save([e for e in entries if e != entry])
 
 
 def fav_entries():
@@ -1243,6 +1375,20 @@ def add_favourites(nodes):
     if added and not fav_save(entries):
         return 0
     return added
+
+
+def offer_parents(nodes):
+    # A plain node (not a Connect node) that is favourited can have a Connect parent, so children can be
+    # connected to it from the Ctrl+Tab list. Asks once for all the plain nodes that have none yet and
+    # makes them on a yes. Returns the parents made.
+    plain = [x for x in nodes if 'connectNode' not in x.knobs()
+             and not [p for p in children_of(x) if not is_dummy(p)]]
+    if not plain:
+        return []
+    if not nuke.ask('Create a Connect parent for %s, so children can be connected to it?'
+                    % ', '.join(x.name() for x in plain)):
+        return []
+    return [make_node(source=x, base=x.name()) for x in plain]
 
 
 def add_favourite(node=None):
@@ -1447,6 +1593,7 @@ def favourites_panel():
             nuke.message('No node selected in the Node Graph. Click a node there, then click Add Selected.')
             return
         add_favourites(sel)
+        offer_parents(sel)
         fill()
 
     def open_props(*_):
@@ -1468,7 +1615,7 @@ def favourites_panel():
     def remove(*_):
         row = current()
         if row is not None and row[0] is not None:
-            fav_save([e for e in fav_load() if e != row[0]])
+            fav_remove(row[0])
             fill()
 
     def made(node):
@@ -1545,6 +1692,8 @@ def upgrade(n):
         if name in n.knobs():
             kept[name] = n[name].value()
             n.removeKnob(n[name])
+    if 'connectRename' not in n.knobs():
+        n.addKnob(rename_knob(base_of(n)))      # before the identity knobs, which are put back last
     ensure_ids(n)
     for name, value in kept.items():
         n[name].setValue(value)
@@ -1552,6 +1701,7 @@ def upgrade(n):
     if legacy:
         n['connectUUID'].setValue(legacy)
     n['connectNode'].clearFlag(nuke.DO_NOT_WRITE)
+    n['connectNode'].setFlag(nuke.INVISIBLE)
     up = up_of(n)
     if up is not None and not n['connectNode'].value():
         n['connectNode'].setValue(up.name())
