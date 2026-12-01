@@ -13,8 +13,8 @@
 #
 # Install: drop this file somewhere on NUKE_PATH (e.g. ~/.nuke) and add to
 # menu.py:
-#     import sid_match_tools
-#     sid_match_tools.install_menu()
+#     import sidee_cc
+#     sidee_cc.install_menu()
 # Nodes > Sid then has Neutralize / Match Black / Match White.
 #
 # Each gizmo has Mode (Live/Locked), Mix, Analysis Size (proxy resolution
@@ -484,7 +484,7 @@ def _install_knob_hooks(group, setref_fn_name=None):
         "elif k is not None and k.name() == 'refFrame':\n"
         "    _s.%s(g, True)\n" % setref_fn_name) if setref_fn_name else ""
     script = (
-        "import sid_match_tools as _s\n"
+        "import sidee_cc as _s\n"
         "k = nuke.thisKnob()\n"
         "g = nuke.thisNode()\n"
         "if k is not None and k.name() == 'clampMinAll':\n"
@@ -671,7 +671,7 @@ def analyze_all_frames(group, analyze_fn_name):
 def _analyze_all_button(analyze_fn_name):
     button = nuke.PyScript_Knob(
         "analyzeAll", "Analyze All Frames",
-        "import sid_match_tools; sid_match_tools.analyze_all_frames(nuke.thisNode(), %r)" % analyze_fn_name)
+        "import sidee_cc; sidee_cc.analyze_all_frames(nuke.thisNode(), %r)" % analyze_fn_name)
     button.setTooltip("Analyzes every frame of the project range and keyframes the result, so the match "
                       "follows values that change over the shot. Live uses the Target of each frame; "
                       "Locked matches the stored reference on every frame. Analyze replaces it with one "
@@ -800,11 +800,11 @@ def make_match_black():
                 k.setValue(1.0)
         analyze_btn = nuke.PyScript_Knob(
             "analyze", "Analyze",
-            "import sid_match_tools; sid_match_tools._mb_analyze(nuke.thisNode(), True)")
+            "import sidee_cc; sidee_cc._mb_analyze(nuke.thisNode(), True)")
         analyze_btn.setFlag(nuke.STARTLINE)
         setref_btn = nuke.PyScript_Knob(
             "setref", "Set Reference",
-            "import sid_match_tools; sid_match_tools._mb_set_reference(nuke.thisNode())")
+            "import sidee_cc; sidee_cc._mb_set_reference(nuke.thisNode())")
         refframe_k = nuke.Int_Knob("refFrame", "Reference Frame")
         refframe_k.setValue(1)
         refframe_k.setFlag(nuke.STARTLINE)
@@ -814,7 +814,7 @@ def make_match_black():
             "frame (which then updates this box to match).")
         reset_btn = nuke.PyScript_Knob(
             "reset", "Reset",
-            "import sid_match_tools; sid_match_tools._mb_reset(nuke.thisNode())")
+            "import sidee_cc; sidee_cc._mb_reset(nuke.thisNode())")
         reset_btn.setFlag(nuke.STARTLINE)
         for k in ([mode_k, mask_apply_k, view_mask_k, pct_k, mix_k, size_k] + hidden + _clamp_knobs() +
                   _range_info_knobs() + [analyze_btn, _analyze_all_button("_mb_analyze"), refframe_k, setref_btn, reset_btn]):
@@ -948,11 +948,11 @@ def make_match_white():
                 k.setValue(1.0)
         analyze_btn = nuke.PyScript_Knob(
             "analyze", "Analyze",
-            "import sid_match_tools; sid_match_tools._mw_analyze(nuke.thisNode(), True)")
+            "import sidee_cc; sidee_cc._mw_analyze(nuke.thisNode(), True)")
         analyze_btn.setFlag(nuke.STARTLINE)
         setref_btn = nuke.PyScript_Knob(
             "setref", "Set Reference",
-            "import sid_match_tools; sid_match_tools._mw_set_reference(nuke.thisNode())")
+            "import sidee_cc; sidee_cc._mw_set_reference(nuke.thisNode())")
         refframe_k = nuke.Int_Knob("refFrame", "Reference Frame")
         refframe_k.setValue(1)
         refframe_k.setFlag(nuke.STARTLINE)
@@ -962,7 +962,7 @@ def make_match_white():
             "frame (which then updates this box to match).")
         reset_btn = nuke.PyScript_Knob(
             "reset", "Reset",
-            "import sid_match_tools; sid_match_tools._mw_reset(nuke.thisNode())")
+            "import sidee_cc; sidee_cc._mw_reset(nuke.thisNode())")
         reset_btn.setFlag(nuke.STARTLINE)
         for k in ([mode_k, mask_apply_k, view_mask_k, pct_k, mix_k, size_k] + hidden + _clamp_knobs() +
                   _range_info_knobs() + [analyze_btn, _analyze_all_button("_mw_analyze"), refframe_k, setref_btn, reset_btn]):
@@ -1269,11 +1269,11 @@ def make_neutralize():
 
         analyze_btn = nuke.PyScript_Knob(
             "analyze", "Analyze (click after changing Bands too)",
-            "import sid_match_tools; sid_match_tools._nz_analyze(nuke.thisNode(), True)")
+            "import sidee_cc; sidee_cc._nz_analyze(nuke.thisNode(), True)")
         analyze_btn.setFlag(nuke.STARTLINE)
         setref_btn = nuke.PyScript_Knob(
             "setref", "Set Reference",
-            "import sid_match_tools; sid_match_tools._nz_set_reference(nuke.thisNode())")
+            "import sidee_cc; sidee_cc._nz_set_reference(nuke.thisNode())")
         refframe_k = nuke.Int_Knob("refFrame", "Reference Frame")
         refframe_k.setValue(1)
         refframe_k.setFlag(nuke.STARTLINE)
@@ -1283,7 +1283,7 @@ def make_neutralize():
             "frame (which then updates this box to match).")
         reset_btn = nuke.PyScript_Knob(
             "reset", "Reset",
-            "import sid_match_tools; sid_match_tools._nz_reset(nuke.thisNode())")
+            "import sidee_cc; sidee_cc._nz_reset(nuke.thisNode())")
         reset_btn.setFlag(nuke.STARTLINE)
 
         for k in ([bands_k, mode_k, mask_apply_k, view_mask_k, mix_k, size_k, preserve_sat_k] + hidden + _clamp_knobs() +
@@ -1564,11 +1564,11 @@ def make_match_colour():
 
         analyze_btn = nuke.PyScript_Knob(
             "analyze", "Analyze",
-            "import sid_match_tools; sid_match_tools._mc_analyze(nuke.thisNode(), True)")
+            "import sidee_cc; sidee_cc._mc_analyze(nuke.thisNode(), True)")
         analyze_btn.setFlag(nuke.STARTLINE)
         setref_btn = nuke.PyScript_Knob(
             "setref", "Set Reference",
-            "import sid_match_tools; sid_match_tools._mc_set_reference(nuke.thisNode())")
+            "import sidee_cc; sidee_cc._mc_set_reference(nuke.thisNode())")
         refframe_k = nuke.Int_Knob("refFrame", "Reference Frame")
         refframe_k.setValue(1)
         refframe_k.setFlag(nuke.STARTLINE)
@@ -1578,7 +1578,7 @@ def make_match_colour():
             "frame (which then updates this box to match).")
         reset_btn = nuke.PyScript_Knob(
             "reset", "Reset",
-            "import sid_match_tools; sid_match_tools._mc_reset(nuke.thisNode())")
+            "import sidee_cc; sidee_cc._mc_reset(nuke.thisNode())")
         reset_btn.setFlag(nuke.STARTLINE)
 
         for k in ([mode_k, mask_apply_k, view_mask_k, mix_k, size_k, preserve_sat_k] + hidden + _clamp_knobs() +

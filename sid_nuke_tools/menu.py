@@ -1,5 +1,5 @@
-import sid_match_tools
-sid_match_tools.install_menu()
+import sidee_cc
+sidee_cc.install_menu()
 
 import sid_alpha_edge
 sid_alpha_edge.install_menu()

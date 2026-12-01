@@ -6,7 +6,7 @@ Contents
 sid_nuke_tools/            the plugin folder (copy this into Nuke)
   init.py                  puts the tool folders below on Nuke's plugin path
   menu.py                  registers every tool under Nodes > Sid
-  match/                   sid_match_tools.py - Neutralize, Match Black,
+  match/                   sidee_cc.py - Neutralize, Match Black,
                            Match White, Match Colour
   edge/                    sid_alpha_edge.py - Alpha Edge
                            sid_edge_extend.py - Edge Extend Blur
@@ -71,7 +71,7 @@ switches column. Registered by menu.py as Nodes > Sid > Connect.
   another child of it (a parent pasted into a script without it stays a parent).
 You can also paste the file into the Script Editor to open the same popup.
 
-Match Tools (sid_match_tools.py)
+Match Tools (sidee_cc.py)
 ---------------------------------
 Each node takes Source (input 0), Target (input 1), and an optional
 Mask (input 2).
