@@ -1,6 +1,8 @@
 # Connect node v5 for Nuke 17.
 # Save as connect_node.py in your ~/.nuke folder and add the menu lines to menu.py.
 # Or paste into the Script Editor to open the Connect popup.
+import colorsys
+import random
 import re
 import textwrap
 import uuid
@@ -70,8 +72,8 @@ def describe(node):
 #   callback event comes first after the node is complete (not tied to one particular knob).
 # While a paste is still restoring the node's knobs (the identity knobs do not exist yet) it does
 # nothing; the last restored knob gives it its turn.
-# Dragging or selecting the node does nothing. The class tint comes from connect_node.py; without
-# the module the plain role colour is used.
+# Dragging or selecting the node does nothing, and no callback runs on UI updates or redraws. The
+# display and the tint come from connect_node.py; without the module the node keeps its wire only.
 RESOLVE = """
 role = n['connectRole'].value()
 uid = n['connectUUID'].value()
@@ -143,29 +145,20 @@ except Exception:
     traceback.print_exc()
 """
 
-# The display: info line and tile colour.
+# The display (info line, tile colour, remembered source) is connect_node.refresh_display. When this
+# node's wire or target changes, the Connect nodes wired below it are refreshed too: that is what
+# keeps them current, so nothing has to poll.
 DISPLAY = """
-info, ok = describe(n)
-color = OK_COLOR
 try:
     import connect_node
-    color = connect_node.tint_color(n, connect_node.role_color(n, OK_COLOR))
-except Exception:
+    connect_node.refresh_display(n, OK_COLOR)
+    if k in ('inputChange', 'connectNode'):
+        connect_node.refresh_below(n)
+except ImportError:
     pass
-if not ok:
-    color = 0xFF000000
-src = up_of(n)
-hops = 0
-while src is not None and 'connectNode' in src.knobs() and hops < 20:
-    src = up_of(src)
-    hops += 1
-if src is not None and 'connectNode' not in src.knobs() and 'connectSource' in n.knobs():
-    if n['connectSource'].value() != src.name():
-        n['connectSource'].setValue(src.name())
-if 'parentInfo' in n.knobs() and n['parentInfo'].value() != info:
-    n['parentInfo'].setValue(info)
-if n['tile_color'].value() != color:
-    n['tile_color'].setValue(color)
+except Exception:
+    import traceback
+    traceback.print_exc()
 """
 
 CALLBACK = DESCRIBE + """
@@ -177,10 +170,6 @@ except Exception:
 have = n.knobs()
 if k not in ('xpos', 'ypos', 'selected') and 'connectRole' in have and 'connectUUID' in have:
 """ + textwrap.indent(RENAME + RESOLVE + SETTLE + DISPLAY, '    ')
-
-# updateUI refreshes the display (and gives settle_parent a second chance): it runs often and must
-# stay cheap, which the once-per-node marker in settle_parent guarantees.
-REFRESH = DESCRIBE + "\nn = nuke.thisNode()\n" + SETTLE + DISPLAY
 
 PICK_SELECTED = """
 n = nuke.thisNode()
@@ -648,16 +637,27 @@ def base_of(connect):
     return re.sub(r'(_parent|_child|_head|_tail|_connect_parent|_connect_child)\d*$', '', connect.name())
 
 
+def backdrop_colours(rng=random):
+    # (fill, text) colours for a new Backdrop, as 0xRRGGBBAA: a random hue, with the text white on a
+    # dark fill and black on a light one.
+    red, green, blue = colorsys.hsv_to_rgb(rng.random(), rng.uniform(0.35, 0.7), rng.uniform(0.25, 0.95))
+    light = 0.2126 * red + 0.7152 * green + 0.0722 * blue > 0.5
+    fill = (int(round(red * 255)) << 24) | (int(round(green * 255)) << 16) | (int(round(blue * 255)) << 8) | 0xff
+    return fill, 0x000000ff if light else 0xffffffff
+
+
 def backdrop_around(nodes, label):
     # A Backdrop behind `nodes` with the label on top: 30 px each side, room above for the label.
-    # Made with TCL.
+    # Each one gets its own random colour (see backdrop_colours). Made with TCL.
+    fill, ink = backdrop_colours()
     left = min(x.xpos() for x in nodes)
     top = min(x.ypos() for x in nodes)
     right = max(x.xpos() + x.screenWidth() for x in nodes)
     bottom = max(x.ypos() + x.screenHeight() for x in nodes)
     text = ''.join(('\\' + c) if c in '\\"$[]' else c for c in label)
-    nuke.tcl('BackdropNode {xpos %d ypos %d bdwidth %d bdheight %d label "%s" note_font_size 40 selected false}'
-             % (left - 30, top - 70, right - left + 60, bottom - top + 100, text))
+    nuke.tcl('BackdropNode {xpos %d ypos %d bdwidth %d bdheight %d label "%s" note_font_size 40 '
+             'tile_color 0x%08x note_font_color 0x%08x selected false}'
+             % (left - 30, top - 70, right - left + 60, bottom - top + 100, text, fill, ink))
 
 
 def clean_name(text):
@@ -818,7 +818,6 @@ def make_node(dummy=False, source=None, pos=None, base=None):
     # Callbacks last, so they never fire while knobs are still being added.
     ok_color = DUMMY_COLOR if dummy else (CHILD_COLOR if is_child else CONNECT_COLOR)
     n['knobChanged'].setValue(CALLBACK.replace('OK_COLOR', hex(ok_color)))
-    n['updateUI'].setValue(REFRESH.replace('OK_COLOR', hex(ok_color)))
 
     if source is not None:
         # Same two steps as the Pick Selected Node button.
@@ -1049,6 +1048,21 @@ def list_broken():
     list_all(broken_only=True)
 
 
+def _rows(pos, height):
+    # Splits the nodes into rows: nodes whose vertical spans overlap share a row. Returns lists of
+    # indexes, top row first.
+    rows = []
+    bottom = None
+    for i in sorted(range(len(pos)), key=lambda k: pos[k][1]):
+        if rows and pos[i][1] < bottom:
+            rows[-1].append(i)
+            bottom = max(bottom, pos[i][1] + height[i])
+        else:
+            rows.append([i])
+            bottom = pos[i][1] + height[i]
+    return rows
+
+
 def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, gap=TIDY_GAP, mirror='Off'):
     # The layout maths of Tidy, with no Nuke in it. rects = [(x, y, width, height), ...]; returns the
     # new (x, y) of each, in the same order.
@@ -1058,7 +1072,8 @@ def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, ga
     #   v_align: Left / Centre / Right puts them on one vertical line (same X).
     #   h_space / v_space: 0 leaves that axis alone; above 0 every gap between neighbouring nodes along
     #   it is made exactly that wide (never less than gap) and the group stays centred on where it was,
-    #   so the first and last node move.
+    #   so the first and last node move. h_space works on each row of nodes on its own (a row = nodes
+    #   whose heights overlap), centred on that row, so a row spreads both left and right of its centre.
     # Nodes that are still closer than gap are then pushed apart along the line they were aligned
     # on, or along the shorter way out when neither or both alignments are on.
     n = len(rects)
@@ -1106,14 +1121,15 @@ def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, ga
         if space <= 0 or n < 2:
             continue
         space = max(float(space), float(gap))
-        order = sorted(range(n), key=lambda i: pos[i][axis])
-        start = min(pos[i][axis] for i in range(n))
-        end = max(pos[i][axis] + size[i] for i in range(n))
-        total = sum(size) + space * (n - 1)
-        at = (start + end) / 2.0 - total / 2.0
-        for i in order:
-            pos[i][axis] = at
-            at += size[i] + space
+        for line in (_rows(pos, height) if axis == 0 else [list(range(n))]):
+            order = sorted(line, key=lambda i: pos[i][axis])
+            start = min(pos[i][axis] for i in line)
+            end = max(pos[i][axis] + size[i] for i in line)
+            total = sum(size[i] for i in line) + space * (len(line) - 1)
+            at = (start + end) / 2.0 - total / 2.0
+            for i in order:
+                pos[i][axis] = at
+                at += size[i] + space
 
     along_x = h_align != 'Off' and v_align == 'Off'
     along_y = v_align != 'Off' and h_align == 'Off'
@@ -1181,6 +1197,33 @@ def tidy():
         return
     if wrap.value():
         backdrop_around(nodes, label.value())
+
+
+def refresh_display(n, ok_color):
+    # The info line, tile colour and remembered source of one Connect node. Writes only what changed.
+    info, ok = describe(n)
+    color = 0xFF000000 if not ok else tint_color(n, role_color(n, ok_color))
+    src = real_source(n)
+    if src is not None and 'connectSource' in n.knobs() and n['connectSource'].value() != src.name():
+        n['connectSource'].setValue(src.name())
+    if 'parentInfo' in n.knobs() and n['parentInfo'].value() != info:
+        n['parentInfo'].setValue(info)
+    if n['tile_color'].value() != color:
+        n['tile_color'].setValue(color)
+
+
+def refresh_below(node):
+    # Redoes the display of the Connect nodes wired below node, and of theirs in turn. It follows the
+    # wires only (never the whole graph) and visits each node once.
+    seen = set()
+    todo = [node]
+    while todo:
+        for x in todo.pop().dependent(nuke.INPUTS | nuke.HIDDEN_INPUTS, False):
+            if x.fullName() in seen or 'connectNode' not in x.knobs():
+                continue
+            seen.add(x.fullName())
+            refresh_display(x, CONNECT_COLOR)
+            todo.append(x)
 
 
 def real_source(node):
@@ -1710,7 +1753,7 @@ def upgrade(n):
         n['connectSource'].setValue(src.name())
     colour = hex(role_color(n, CONNECT_COLOR))
     n['knobChanged'].setValue(CALLBACK.replace('OK_COLOR', colour))
-    n['updateUI'].setValue(REFRESH.replace('OK_COLOR', colour))
+    n['updateUI'].setValue('')      # older versions refreshed on every UI update, which slows a big script
     for name, code in BUTTON_CODE.items():
         if name in n.knobs():
             n[name].setCommand(code)
