@@ -72,8 +72,11 @@ def describe(node):
 #   callback event comes first after the node is complete (not tied to one particular knob).
 # While a paste is still restoring the node's knobs (the identity knobs do not exist yet) it does
 # nothing; the last restored knob gives it its turn.
-# Dragging or selecting the node does nothing, and no callback runs on UI updates or redraws. The
-# display and the tint come from connect_node.py; without the module the node keeps its wire only.
+# Dragging or selecting the node does nothing. The display and the tint come from connect_node.py;
+# without the module the node keeps its wire only.
+# A pasted or loaded node is wired by its first UI update (UPDATE below), because Nuke does not
+# always call knobChanged for the knobs a paste restores. UPDATE runs once per copy of the node: the
+# connectChecked marker, never saved, is set when it is done, and after that UPDATE is a one-line test.
 RESOLVE = """
 role = n['connectRole'].value()
 uid = n['connectUUID'].value()
@@ -170,6 +173,21 @@ except Exception:
 have = n.knobs()
 if k not in ('xpos', 'ypos', 'selected') and 'connectRole' in have and 'connectUUID' in have:
 """ + textwrap.indent(RENAME + RESOLVE + SETTLE + DISPLAY, '    ')
+
+# updateUI. It runs on nearly every UI event for every Connect node, so it must cost almost nothing:
+# one knob read, and the real work (connect_node.on_update) only until the node has been settled.
+UPDATE = """
+try:
+    done = nuke.thisNode()['connectChecked'].value()
+except (NameError, KeyError):
+    done = ''
+if not done:
+    try:
+        import connect_node
+        connect_node.on_update()
+    except ImportError:
+        pass
+"""
 
 PICK_SELECTED = """
 n = nuke.thisNode()
@@ -818,6 +836,7 @@ def make_node(dummy=False, source=None, pos=None, base=None):
     # Callbacks last, so they never fire while knobs are still being added.
     ok_color = DUMMY_COLOR if dummy else (CHILD_COLOR if is_child else CONNECT_COLOR)
     n['knobChanged'].setValue(CALLBACK.replace('OK_COLOR', hex(ok_color)))
+    n['updateUI'].setValue(UPDATE)
 
     if source is not None:
         # Same two steps as the Pick Selected Node button.
@@ -1197,6 +1216,21 @@ def tidy():
         return
     if wrap.value():
         backdrop_around(nodes, label.value())
+
+
+_UPDATE_CODE = compile(CALLBACK.replace('OK_COLOR', hex(CONNECT_COLOR)), '<connect update>', 'exec')
+
+
+def on_update():
+    # Called by a Connect node's updateUI until the node has been settled: the node does what its
+    # callback does for any change (wire to its source or parent, take its children, show its state),
+    # then the marker is set so this is not called again for this copy of the node. The code is
+    # compiled once, here, not on every UI event.
+    node = nuke.thisNode()
+    exec(_UPDATE_CODE, {'nuke': nuke})
+    ensure_ids(node)
+    if not node['connectChecked'].value():
+        node['connectChecked'].setValue('1')
 
 
 def refresh_display(n, ok_color):
@@ -1753,7 +1787,7 @@ def upgrade(n):
         n['connectSource'].setValue(src.name())
     colour = hex(role_color(n, CONNECT_COLOR))
     n['knobChanged'].setValue(CALLBACK.replace('OK_COLOR', colour))
-    n['updateUI'].setValue('')      # older versions refreshed on every UI update, which slows a big script
+    n['updateUI'].setValue(UPDATE)
     for name, code in BUTTON_CODE.items():
         if name in n.knobs():
             n[name].setCommand(code)
