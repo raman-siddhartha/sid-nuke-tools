@@ -23,6 +23,12 @@
 # Neutralize also has Bands (1/3/5) -- after changing it, click Analyze
 # once to rebuild the band layout.
 #
+# Nothing analyzes on its own: changing a knob or a wire never samples. Analyze
+# measures the current frame; Analyze All Frames measures every frame of the
+# project range and keyframes the result (Live: the Target of each frame;
+# Locked: the stored reference on every frame). Analyze again for one fixed
+# result.
+#
 # Known approximation: Neutralize blends tonal bands by each pixel's RAW
 # LUMA rather than its percentile rank within the frame (a per-pixel rank
 # needs a global sort, which has no per-pixel Expression-node equivalent).
@@ -32,6 +38,10 @@
 # Grade node computes via its blackpoint/black, whitepoint/white knobs).
 #
 # Strict ASCII.
+
+import contextlib
+import io
+import re
 
 import nuke
 
@@ -425,6 +435,7 @@ def _auto_clamp_from_target(group, tgt_px):
     to what Target actually has rather than a generic 0..1."""
     if not tgt_px:
         return
+    _flatten_solve(group)
     mn = [min(px[c] for px in tgt_px) for c in range(3)]
     mx = [max(px[c] for px in tgt_px) for c in range(3)]
     group["clampMin"].setValue(mn)
@@ -462,23 +473,13 @@ def _sync_clamp_mirror(group, which):
         group["clamp%s%s" % (which, ch)].setValue(rgb_knob.value(i))
 
 
-def _install_live_refresh(group, analyze_fn_name, extra_knobs=(), setref_fn_name=None):
-    """Mode, input-connection changes, and now any of `extra_knobs` (the
-    gizmo's own analysis-affecting params -- percent/bands/analysisSize)
-    all re-run the analysis automatically, so adjusting any of those
-    doesn't need a manual Analyze click. What is deliberately NOT included:
-    a per-frame/time trigger -- re-running the pixel-sampling loop on every
-    single frame during playback or scrubbing would stutter it; Analyze
-    stays a manual click for "I moved to a different shot" type changes.
-    `refFrame` (when `setref_fn_name` is given) is the one exception:
-    typing a frame number directly into that box re-samples the
-    reference at that frame, an alternate path to clicking Set
-    Reference."""
-    # Mode-aware: switching TO Live re-samples target live; switching TO
-    # Locked uses whatever was last cached by Set Reference, same contract
-    # as pressing those buttons directly -- a mode flip was wrongly always
-    # forcing a live re-sample regardless of which way it flipped.
-    watched = ("mode",) + tuple(extra_knobs)
+def _install_knob_hooks(group, setref_fn_name=None):
+    """Keeps the Clamp knobs in step with each other, and (when
+    `setref_fn_name` is given) re-samples the reference when a frame number is
+    typed into `refFrame`. Nothing here analyzes on its own: Analyze and Set
+    Reference are the only things that sample, so changing a knob or a wire
+    never starts a sampling run. Any input-change hook left on the node by an
+    older version is cleared."""
     refframe_clause = (
         "elif k is not None and k.name() == 'refFrame':\n"
         "    _s.%s(g, True)\n" % setref_fn_name) if setref_fn_name else ""
@@ -494,26 +495,188 @@ def _install_live_refresh(group, analyze_fn_name, extra_knobs=(), setref_fn_name
         "    _s._sync_clamp_mirror(g, 'Min')\n"
         "elif k is not None and k.name() == 'clampMax':\n"
         "    _s._sync_clamp_mirror(g, 'Max')\n"
-        + refframe_clause +
-        "if k is not None and k.name() in %r:\n"
-        "    _s.%s(g, g['mode'].value() == 'Live')\n" % (watched, analyze_fn_name))
+        + refframe_clause)
     group["knobChanged"].setValue(script)
-    group["inputChange"].setValue(
-        "import sid_match_tools as _s\n"
-        "_s._on_input_change(nuke.thisNode(), %r)\n" % analyze_fn_name)
+    group["inputChange"].setValue("")
 
 
-def _on_input_change(group, analyze_fn_name):
-    """inputChange handler. Respects Mode (it used to force a Live
-    re-sample even in Locked mode, overwriting the locked solve), and
-    skips sampling while the wiring is incomplete: no Source, or Live
-    with no Target (which would solve against an empty target)."""
-    if group.input(0) is None:
-        return
+def _has_pixels(pixels):
+    """True when the sampled plane has something to measure: at least one
+    pixel with weight above zero (an empty input, or alpha 0 everywhere, gives
+    none)."""
+    return any(px[3] > 0.0 for px in pixels)
+
+
+def _nothing_to_sample(group, lines, what):
+    """Tells the user, in the Range Info box and the console, that `what` had
+    no pixels to measure, so the previous result is kept."""
+    lines = list(lines) + ["%s has no pixels to sample (nothing connected, or alpha 0). "
+                           "Nothing was changed." % what]
+    print(lines[-1])
+    _show_ranges(group, lines)
+
+
+# -- Analyze All Frames -----------------------------------------------------------
+
+# The knobs an analysis writes its solve into (the gains and offsets, the band and curve values and
+# the clamp limits the Grade / Expression nodes read). Analyze All Frames keyframes these.
+_SOLVED = re.compile(r"^([ab]\d?[RGB]|alum\d|blum\d|cg\d|clamp(Min|Max)[RGB]|mc[XY]\d+[RGBC]?)$")
+
+
+def _flatten_solve(group):
+    """A single analysis replaces any per-frame keys left by Analyze All
+    Frames with one fixed solve."""
+    for name in group.knobs():
+        if _SOLVED.match(name):
+            knob = group[name]
+            if knob.isAnimated():
+                knob.clearAnimated()
+
+
+class _FrameKnob(object):
+    """One knob of a _FrameProxy: reads come from the real knob, writes are
+    only recorded."""
+
+    def __init__(self, proxy, name):
+        self.proxy = proxy
+        self.name = name
+
+    def value(self, *index):
+        if self.name in self.proxy.written:
+            return self.proxy.written[self.name]
+        return self.proxy.group[self.name].value(*index)
+
+    def setValue(self, value, *_):
+        self.proxy.written[self.name] = value
+
+    def isAnimated(self):
+        return False
+
+    def clearAnimated(self):
+        pass
+
+
+class _FrameProxy(object):
+    """Stands in for the Group while one frame is analyzed: the analysis reads
+    the Group's knobs as they are, its inputs are held at `frame`, and
+    everything it writes is recorded in `written` instead of landing on the
+    Group."""
+
+    def __init__(self, group, frame):
+        self.group = group
+        self.frame = frame
+        self.written = {}
+        self.held = {}
+
+    def __getitem__(self, name):
+        return _FrameKnob(self, name)
+
+    def knobs(self):
+        return self.group.knobs()
+
+    def input(self, index):
+        node = self.group.input(index)
+        if node is None:
+            return None
+        if index not in self.held:
+            held = _frame_hold(node, self.frame)
+            if held is None:
+                raise RuntimeError("this Nuke has no FrameHold first-frame knob, so frames cannot be held")
+            self.held[index] = held
+        return self.held[index]
+
+    def release(self):
+        for held in self.held.values():
+            nuke.delete(held)
+        self.held = {}
+
+
+def _write_keys(group, per_frame):
+    """Puts the per-frame solves on the Group: a knob that is the same on every
+    frame stays a plain value, one that changes gets a key on each analyzed
+    frame."""
+    frames = sorted(per_frame)
+    names = set()
+    for frame in frames:
+        names.update(per_frame[frame])
+    for name in sorted(names):
+        series = [(f, per_frame[f][name]) for f in frames if name in per_frame[f]]
+        knob = group[name]
+        knob.clearAnimated()
+        if max(v for _f, v in series) - min(v for _f, v in series) <= 1e-9:
+            knob.setValue(series[0][1])
+            continue
+        knob.setAnimated()
+        for frame, value in series:
+            knob.setValueAt(value, frame)
+
+
+def analyze_all_frames(group, analyze_fn_name):
+    """The Analyze All Frames button. Runs the tool's analysis on every frame of
+    the project range (Source, and the Target too in Live mode, sampled at that
+    frame) and keyframes the solve, so the match follows values that change
+    over the shot. In Locked mode the stored reference is matched on every
+    frame. Nothing is written if it is cancelled or no frame has pixels."""
     live = group["mode"].value() == "Live"
-    if live and group.input(1) is None:
+    if group.input(0) is None or (live and group.input(1) is None):
+        nuke.message("Connect Source%s first." % (" and Target" if live else ""))
         return
-    globals()[analyze_fn_name](group, live)
+    first = int(float(nuke.tcl("value root.first_frame")))
+    last = int(float(nuke.tcl("value root.last_frame")))
+    analyze = globals()[analyze_fn_name]
+    per_frame = {}
+    skipped = []
+    cancelled = False
+    task = nuke.ProgressTask("Analyze All Frames")
+    try:
+        for index, frame in enumerate(range(first, last + 1)):
+            if task.isCancelled():
+                cancelled = True
+                break
+            task.setMessage("Frame %d (%d - %d)" % (frame, first, last))
+            task.setProgress(int(100.0 * index / (last - first + 1)))
+            proxy = _FrameProxy(group, frame)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    analyze(proxy, live)
+            finally:
+                proxy.release()
+            solved = dict((k, float(v)) for k, v in proxy.written.items()
+                          if _SOLVED.match(k) and isinstance(v, (int, float)))
+            if solved:
+                per_frame[frame] = solved
+            else:
+                skipped.append(frame)
+    finally:
+        del task
+    if cancelled:
+        nuke.message("Analyze All Frames was cancelled. Nothing was changed.")
+        return
+    if not per_frame:
+        _nothing_to_sample(group, [], "Every frame")
+        return
+    nuke.Undo.begin("Analyze All Frames")
+    try:
+        _write_keys(group, per_frame)
+    finally:
+        nuke.Undo.end()
+    line = "All frames: %d - %d analyzed (%s)." % (first, last, "Source and Target per frame" if live
+                                                  else "Source per frame, stored reference")
+    if skipped:
+        line += " %d frame(s) had no pixels and were skipped." % len(skipped)
+    print(line)
+    _show_ranges(group, [line])
+
+
+def _analyze_all_button(analyze_fn_name):
+    button = nuke.PyScript_Knob(
+        "analyzeAll", "Analyze All Frames",
+        "import sid_match_tools; sid_match_tools.analyze_all_frames(nuke.thisNode(), %r)" % analyze_fn_name)
+    button.setTooltip("Analyzes every frame of the project range and keyframes the result, so the match "
+                      "follows values that change over the shot. Live uses the Target of each frame; "
+                      "Locked matches the stored reference on every frame. Analyze replaces it with one "
+                      "fixed result again.")
+    return button
 
 
 # -- Match Black ----------------------------------------------------------
@@ -522,6 +685,9 @@ def _mb_analyze(group, use_live_target):
     size = group["analysisSize"].value()
     pct = group["percent"].value()
     src_px = _sample_plane(group.input(0), size, _mask_for(group, "Source"))
+    if not _has_pixels(src_px):
+        _nothing_to_sample(group, [], "Source")
+        return
     lines = [_format_range("MatchBlack src", src_px)]
 
     # Pivot pinned to literal white (1.0), not a sampled near-white
@@ -535,12 +701,16 @@ def _mb_analyze(group, use_live_target):
 
     if use_live_target:
         tgt_px = _sample_plane(group.input(1), size, _mask_for(group, "Target"))
+        if not _has_pixels(tgt_px):
+            _nothing_to_sample(group, [], "Target")
+            return
         _auto_clamp_from_target(group, tgt_px)
         lines.append(_format_range("MatchBlack target", tgt_px))
         tgt_black = _weighted_percentile_anchor(tgt_px, pct, True)
     else:
         tgt_black = (group["refR"].value(), group["refG"].value(), group["refB"].value())
 
+    _flatten_solve(group)
     a, b = _solve_two_point(src_pivot, src_black, tgt_black)
     group["aR"].setValue(a[0]); group["aG"].setValue(a[1]); group["aB"].setValue(a[2])
     group["bR"].setValue(b[0]); group["bG"].setValue(b[1]); group["bB"].setValue(b[2])
@@ -559,6 +729,9 @@ def _mb_set_reference(group, use_frame_from_box=False):
         frame = int(round(nuke.frame()))
         tgt_px = _sample_plane(group.input(1), size, _mask_for(group, "Target"))
         group["refFrame"].setValue(frame)
+    if not _has_pixels(tgt_px):
+        _nothing_to_sample(group, [], "Target")
+        return
     _auto_clamp_from_target(group, tgt_px)
     print(_format_range("MatchBlack target (reference)", tgt_px))
     tb = _weighted_percentile_anchor(tgt_px, pct, True)
@@ -644,20 +817,16 @@ def make_match_black():
             "import sid_match_tools; sid_match_tools._mb_reset(nuke.thisNode())")
         reset_btn.setFlag(nuke.STARTLINE)
         for k in ([mode_k, mask_apply_k, view_mask_k, pct_k, mix_k, size_k] + hidden + _clamp_knobs() +
-                  _range_info_knobs() + [analyze_btn, refframe_k, setref_btn, reset_btn]):
+                  _range_info_knobs() + [analyze_btn, _analyze_all_button("_mb_analyze"), refframe_k, setref_btn, reset_btn]):
             group.addKnob(k)
         _add_credit_knob(group)
 
         _link_grade_to_parent(xform)
-        _install_live_refresh(group, "_mb_analyze", extra_knobs=("percent", "analysisSize", "maskApplyTo"),
-                               setref_fn_name="_mb_set_reference")
+        _install_knob_hooks(group, setref_fn_name="_mb_set_reference")
 
     group["label"].setValue("[value mode] [value percent]%")
-    # Deliberately NOT auto-analyzing here: at this point nothing real is
-    # wired to Input1/Input2 yet (the node was just created), so sampling
-    # now would bake in a degenerate result. The inputChange hook
-    # (_install_live_refresh) runs the real analysis once actual footage
-    # gets connected; until then the defaults above are a safe identity.
+    # Nothing is analyzed here or when wires change: the defaults above are a
+    # safe identity until the user clicks Analyze.
     return group
 
 
@@ -667,6 +836,9 @@ def _mw_analyze(group, use_live_target):
     size = group["analysisSize"].value()
     pct = group["percent"].value()
     src_px = _sample_plane(group.input(0), size, _mask_for(group, "Source"))
+    if not _has_pixels(src_px):
+        _nothing_to_sample(group, [], "Source")
+        return
     lines = [_format_range("MatchWhite src", src_px)]
 
     # Pivot pinned to literal black (0.0), not a sampled near-black
@@ -677,12 +849,16 @@ def _mw_analyze(group, use_live_target):
 
     if use_live_target:
         tgt_px = _sample_plane(group.input(1), size, _mask_for(group, "Target"))
+        if not _has_pixels(tgt_px):
+            _nothing_to_sample(group, [], "Target")
+            return
         _auto_clamp_from_target(group, tgt_px)
         lines.append(_format_range("MatchWhite target", tgt_px))
         tgt_white = _weighted_percentile_anchor(tgt_px, pct, False)
     else:
         tgt_white = (group["refR"].value(), group["refG"].value(), group["refB"].value())
 
+    _flatten_solve(group)
     a, b = _solve_two_point(src_pivot, src_white, tgt_white)
     group["aR"].setValue(a[0]); group["aG"].setValue(a[1]); group["aB"].setValue(a[2])
     group["bR"].setValue(b[0]); group["bG"].setValue(b[1]); group["bB"].setValue(b[2])
@@ -701,6 +877,9 @@ def _mw_set_reference(group, use_frame_from_box=False):
         frame = int(round(nuke.frame()))
         tgt_px = _sample_plane(group.input(1), size, _mask_for(group, "Target"))
         group["refFrame"].setValue(frame)
+    if not _has_pixels(tgt_px):
+        _nothing_to_sample(group, [], "Target")
+        return
     _auto_clamp_from_target(group, tgt_px)
     print(_format_range("MatchWhite target (reference)", tgt_px))
     tw = _weighted_percentile_anchor(tgt_px, pct, False)
@@ -786,17 +965,15 @@ def make_match_white():
             "import sid_match_tools; sid_match_tools._mw_reset(nuke.thisNode())")
         reset_btn.setFlag(nuke.STARTLINE)
         for k in ([mode_k, mask_apply_k, view_mask_k, pct_k, mix_k, size_k] + hidden + _clamp_knobs() +
-                  _range_info_knobs() + [analyze_btn, refframe_k, setref_btn, reset_btn]):
+                  _range_info_knobs() + [analyze_btn, _analyze_all_button("_mw_analyze"), refframe_k, setref_btn, reset_btn]):
             group.addKnob(k)
         _add_credit_knob(group)
 
         _link_grade_to_parent(xform)
-        _install_live_refresh(group, "_mw_analyze", extra_knobs=("percent", "analysisSize", "maskApplyTo"),
-                               setref_fn_name="_mw_set_reference")
+        _install_knob_hooks(group, setref_fn_name="_mw_set_reference")
 
     group["label"].setValue("[value mode] [value percent]%")
-    # See the matching note in make_match_black -- no auto-analyze with
-    # nothing real connected yet; inputChange handles it once wired.
+    # See the matching note in make_match_black: nothing analyzes until Analyze is clicked.
     return group
 
 
@@ -884,12 +1061,18 @@ def _nz_analyze(group, use_live_target):
     size = group["analysisSize"].value()
     preserve_sat = group["preserveSaturation"].value()
     src_px = _sample_plane(group.input(0), size, _mask_for(group, "Source"))
+    if not _has_pixels(src_px):
+        _nothing_to_sample(group, [], "Source")
+        return
     lines = [_format_range("Neutralize src", src_px)]
     src_bands = _band_stats(src_px, bands)
     src_chroma = _chroma_band_means(src_px, bands) if preserve_sat else None
 
     if use_live_target:
         tgt_px = _sample_plane(group.input(1), size, _mask_for(group, "Target"))
+        if not _has_pixels(tgt_px):
+            _nothing_to_sample(group, [], "Target")
+            return
         _auto_clamp_from_target(group, tgt_px)
         lines.append(_format_range("Neutralize target", tgt_px))
         tgt_bands = _band_stats(tgt_px, bands)
@@ -897,6 +1080,7 @@ def _nz_analyze(group, use_live_target):
     elif preserve_sat:
         tgt_chroma = [group["refChroma_%d" % i].value() for i in range(bands)]
 
+    _flatten_solve(group)
     centers = _band_centers(bands)
     spacing = 1.0 / bands
     group["spacing"].setValue(spacing)
@@ -970,6 +1154,9 @@ def _nz_set_reference(group, use_frame_from_box=False):
         frame = int(round(nuke.frame()))
         tgt_px = _sample_plane(group.input(1), size, _mask_for(group, "Target"))
         group["refFrame"].setValue(frame)
+    if not _has_pixels(tgt_px):
+        _nothing_to_sample(group, [], "Target")
+        return
     _auto_clamp_from_target(group, tgt_px)
     print(_format_range("Neutralize target (reference)", tgt_px))
     tgt_bands = _band_stats(tgt_px, bands)
@@ -1100,7 +1287,7 @@ def make_neutralize():
         reset_btn.setFlag(nuke.STARTLINE)
 
         for k in ([bands_k, mode_k, mask_apply_k, view_mask_k, mix_k, size_k, preserve_sat_k] + hidden + _clamp_knobs() +
-                  _range_info_knobs() + [analyze_btn, refframe_k, setref_btn, reset_btn]):
+                  _range_info_knobs() + [analyze_btn, _analyze_all_button("_nz_analyze"), refframe_k, setref_btn, reset_btn]):
             group.addKnob(k)
         _add_credit_knob(group)
 
@@ -1108,12 +1295,9 @@ def make_neutralize():
         xform["expr0"].setValue(_nz_expr_for_channel("R"))
         xform["expr1"].setValue(_nz_expr_for_channel("G"))
         xform["expr2"].setValue(_nz_expr_for_channel("B"))
-        _install_live_refresh(group, "_nz_analyze",
-                               extra_knobs=("bands", "analysisSize", "preserveSaturation", "maskApplyTo"),
-                               setref_fn_name="_nz_set_reference")
+        _install_knob_hooks(group, setref_fn_name="_nz_set_reference")
 
-    # See the matching note in make_match_black -- no auto-analyze with
-    # nothing real connected yet; inputChange handles it once wired.
+    # See the matching note in make_match_black: nothing analyzes until Analyze is clicked.
     group["label"].setValue("[value mode] [value bands] bands")
     return group
 
@@ -1195,9 +1379,20 @@ def _mc_expr_for_channel(ch):
 def _mc_analyze(group, use_live_target):
     size = group["analysisSize"].value()
     src_px = _sample_plane(group.input(0), size, _mask_for(group, "Source"))
+    if not _has_pixels(src_px):
+        _nothing_to_sample(group, [], "Source")
+        return
     lines = [_format_range("MatchColour src", src_px)]
     percentiles = [i * 100.0 / (K_POINTS - 1) for i in range(K_POINTS)]
+    if use_live_target:
+        # Sampled before anything is written, so an empty target leaves the old result whole.
+        tgt_px = _sample_plane(group.input(1), size, _mask_for(group, "Target"))
+        if not _has_pixels(tgt_px):
+            _nothing_to_sample(group, [], "Target")
+            return
+        _auto_clamp_from_target(group, tgt_px)
 
+    _flatten_solve(group)
     for c, ch in enumerate(("R", "G", "B")):
         src_sorted = sorted(px[c] for px in src_px)
         for i, pct in enumerate(percentiles):
@@ -1211,8 +1406,6 @@ def _mc_analyze(group, use_live_target):
         group["mcX%dC" % i].setValue(_nearest_rank_value(src_chroma_sorted, pct))
 
     if use_live_target:
-        tgt_px = _sample_plane(group.input(1), size, _mask_for(group, "Target"))
-        _auto_clamp_from_target(group, tgt_px)
         lines.append(_format_range("MatchColour target", tgt_px))
         for c, ch in enumerate(("R", "G", "B")):
             tgt_sorted = sorted(px[c] for px in tgt_px)
@@ -1248,6 +1441,9 @@ def _mc_set_reference(group, use_frame_from_box=False):
         frame = int(round(nuke.frame()))
         tgt_px = _sample_plane(group.input(1), size, _mask_for(group, "Target"))
         group["refFrame"].setValue(frame)
+    if not _has_pixels(tgt_px):
+        _nothing_to_sample(group, [], "Target")
+        return
     _auto_clamp_from_target(group, tgt_px)
     _print_range("MatchColour target (reference)", tgt_px)
     percentiles = [i * 100.0 / (K_POINTS - 1) for i in range(K_POINTS)]
@@ -1386,7 +1582,7 @@ def make_match_colour():
         reset_btn.setFlag(nuke.STARTLINE)
 
         for k in ([mode_k, mask_apply_k, view_mask_k, mix_k, size_k, preserve_sat_k] + hidden + _clamp_knobs() +
-                  _range_info_knobs() + [analyze_btn, refframe_k, setref_btn, reset_btn]):
+                  _range_info_knobs() + [analyze_btn, _analyze_all_button("_mc_analyze"), refframe_k, setref_btn, reset_btn]):
             group.addKnob(k)
         _add_credit_knob(group)
 
@@ -1394,11 +1590,9 @@ def make_match_colour():
         xform["expr0"].setValue(_mc_expr_for_channel("R"))
         xform["expr1"].setValue(_mc_expr_for_channel("G"))
         xform["expr2"].setValue(_mc_expr_for_channel("B"))
-        _install_live_refresh(group, "_mc_analyze", extra_knobs=("analysisSize", "maskApplyTo"),
-                               setref_fn_name="_mc_set_reference")
+        _install_knob_hooks(group, setref_fn_name="_mc_set_reference")
 
-    # See the matching note in make_match_black -- no auto-analyze with
-    # nothing real connected yet; inputChange handles it once wired.
+    # See the matching note in make_match_black: nothing analyzes until Analyze is clicked.
     group["label"].setValue("[value mode]")
     return group
 
