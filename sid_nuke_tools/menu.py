@@ -13,6 +13,9 @@ sid_edge_extend.install_menu()
 import sid_light_wrap
 sid_light_wrap.install_menu()
 
+import sid_focus_breathing
+sid_focus_breathing.install_menu()
+
 import nuke
 import connect_node
 _cm = nuke.menu('Nodes').addMenu('Sid', icon=None).addMenu('Connect')

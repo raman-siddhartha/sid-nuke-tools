@@ -17,6 +17,7 @@ sid_nuke_tools/            the plugin folder (copy this into Nuke)
                            sid_flare_presets.py (keep them together)
   connect/                 connect_node.py - Connect node: a live pointer to
                            another node, with Favourites panel
+  focus/                   sid_focus_breathing.py - Focus Breathing
 docs/                      design specs and plans
 
 Install
@@ -257,3 +258,17 @@ Line elements (Streak, Spike Ball, Shimmer, Sparkle, Glint)
   not vanish. Multi-Streak: up to 8 streaks (Streak Count with + / -
   buttons), each slot with its own settings and offset. Shimmer has a
   Speed for the flicker.
+
+Focus Breathing (sid_focus_breathing.py)
+----------------------------------------
+Makes an element swell the way a plate does on a rack focus, so an added
+element (a sign on a tower, for example) follows the far element when it
+balloons. Source (input 0) and an optional Mask (input 1).
+
+- Focus: 0 = at rest, 1 = fully racked. Keyframe it along the rack.
+- Focus Curve: Focus is raised to this power (1 = linear).
+- Pivot / Radius: the centre of the bulge and where it fades to nothing.
+- Bulge Width / Bulge Height: how much the centre is magnified along each axis
+  at Focus 1. Negative values squeeze.
+- Output > Bulge Map shows the read displacement (0.5 grey = none).
+Every value can be animated.

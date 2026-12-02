@@ -5,5 +5,5 @@ import os
 import nuke
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-for _folder in ("match", "edge", "lens_flare", "connect"):
+for _folder in ("match", "edge", "lens_flare", "connect", "focus"):
     nuke.pluginAddPath(os.path.join(_HERE, _folder))
