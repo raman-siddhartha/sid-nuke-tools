@@ -271,6 +271,9 @@ balloons. Source (input 0); Mask, Bokeh and Depth are optional inputs.
 - Bulge Width / Bulge Height: how much the centre is magnified along each axis
   at Focus 1. Negative values squeeze.
 - Output > Bulge Map shows the read displacement (0.5 grey = none).
+- Output > Overlay draws over the result: a grid bent by the bulge (its width,
+  height and fade), the radius ring and pivot cross, and a rack graph of Focus
+  over the frame range in the corner.
 
 Defocus tab: Blur Drive = Focus (blur = Blur Size x Focus) or Distance (blur from
 Focus Distance and Element Distance). Bokeh Shape: Disc, Polygon (Blades, Blade

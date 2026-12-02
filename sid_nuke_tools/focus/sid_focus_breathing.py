@@ -30,11 +30,12 @@ import nuke
 GEO = "fbGeo"
 FILTERS = ["Impulse", "Bilinear", "Cubic", "Keys", "Simon", "Rifman", "Mitchell", "Parzen", "Notch", "Lanczos4",
            "Lanczos6", "Sinc4"]                    # the order of Nuke's STMap filter menu
-VIEWS = ["Result", "Bulge Map"]
+VIEWS = ["Result", "Bulge Map", "Overlay"]
 DRIVES = ["Focus", "Distance"]
 SHAPES = ["Disc", "Polygon", "Anamorphic Oval", "Custom Image"]
 DEFAULTS = {"focus": 0.0, "focusCurve": 1.0, "radius": 300.0, "bulgeW": 0.3, "bulgeH": 0.15, "mix": 1.0,
-            "blurSize": 20.0, "blades": 6.0, "bladeRot": 0.0, "ovalStretch": 2.0, "focusDist": 10.0, "elemDist": 20.0}
+            "blurSize": 20.0, "blades": 6.0, "bladeRot": 0.0, "ovalStretch": 2.0, "focusDist": 10.0, "elemDist": 20.0,
+            "gridSpacing": 50.0, "overlayMix": 1.0}
 MAX_RADIUS = 400.0                                  # the largest blur radius (px) the kernels are built for
 LEVELS = 4                                          # blur levels besides the sharp one, for the Depth input
 KDX = "(x-floor(width/2))"                          # kernel centre pixel = Convolve2's origin (see sid_flare_elements)
@@ -118,6 +119,16 @@ def geo_tcl():
         ("ax", "parent.bulgeEnable*parent.bulgeW*%s" % _g("f")),
         ("ay", "parent.bulgeEnable*parent.bulgeH*%s" % _g("f")),
         ("mapOff", "(abs(%s)+abs(%s))<0.000000001" % (_g("ax"), _g("ay"))),
+        # the overlay: bulge amounts it draws (full strength, or the current Focus), the rack graph's box, the playhead
+        ("oax", "parent.bulgeEnable*parent.bulgeW*(parent.ovFull?1:%s)" % _g("f")),
+        ("oay", "parent.bulgeEnable*parent.bulgeH*(parent.ovFull?1:%s)" % _g("f")),
+        ("gbw", "min(400,max(80,Source.width*0.3))"),
+        ("gbh", "%s*0.45" % _g("gbw")),
+        ("gx0", "20"),
+        ("gy0", "20"),
+        ("fst", "root.first_frame"),
+        ("lst", "max(root.first_frame+1,root.last_frame)"),
+        ("cu", "(frame-root.first_frame)/(%s-%s)" % (_g("lst"), _g("fst"))),
         ("shp", "parent.bokehShape==1?1:(parent.bokehShape==3?2:0)"),
         ("ovs", "parent.bokehShape==2?max(1,parent.ovalStretch):1"),
         ("nb", "max(3,floor(parent.blades+0.5))"),
@@ -146,6 +157,71 @@ def _dxdy():
             " temp_name1 dy\n temp_expr1 {y+0.5-%(cy)s}\n"
             " temp_name2 wt\n temp_expr2 {pow(max(0,1-(dx*dx+dy*dy)/(%(rad)s*%(rad)s)),2)}\n"
             % {"cx": _g("cx"), "cy": _g("cy"), "rad": _g("rad")})
+
+
+def _overlay_tcl():
+    """Two drawing images for the Overlay view, left in $ovA / $ovB (premultiplied, over the result): A is a grid warped by
+    the bulge (shows its width and height), the radius ring and the pivot cross; B is the rack graph (the Focus curve over
+    the frame range, raw in grey and eased in yellow, with the current frame in cyan)."""
+    cx, cy, rad = _g("cx"), _g("cy"), _g("rad")
+    gs = "max(4,parent.gridSpacing)"
+    su = "(%s+dx/(1+%s*wt))" % (cx, _g("oax"))
+    sv = "(%s+dy/(1+%s*wt))" % (cy, _g("oay"))
+    grid = ("clamp(1.25-min(abs((%(su)s/%(gs)s)-floor(%(su)s/%(gs)s+0.5))*%(gs)s,"
+            "abs((%(sv)s/%(gs)s)-floor(%(sv)s/%(gs)s+0.5))*%(gs)s),0,1)*0.7*parent.ovGrid" % {"su": su, "sv": sv, "gs": gs})
+    ring = "clamp(1.5-abs(hypot(dx,dy)-%s),0,1)*parent.ovRadius" % rad
+    cross = "(clamp(1.5-abs(dx),0,1)*(abs(dy)<24)+clamp(1.5-abs(dy),0,1)*(abs(dx)<24))*parent.ovRadius"
+    hl = "max(%s,%s)" % (ring, cross)
+    a = ("""
+push $src
+Expression {
+ temp_name0 dx
+ temp_expr0 {x+0.5-%(cx)s}
+ temp_name1 dy
+ temp_expr1 {y+0.5-%(cy)s}
+ temp_name2 wt
+ temp_expr2 {pow(max(0,1-(dx*dx+dy*dy)/(%(rad)s*%(rad)s)),2)}
+ temp_name3 gl
+ temp_expr3 {%(grid)s}
+ expr0 {max(gl,%(hl)s)*(%(hl)s>gl?1:0.15)}
+ expr1 {max(gl,%(hl)s)*(%(hl)s>gl?0.85:0.9)}
+ expr2 {max(gl,%(hl)s)*(%(hl)s>gl?0.1:0.95)}
+ expr3 {max(gl,%(hl)s)}
+ name fbOvA
+}
+set ovA [stack 0]
+""" % {"cx": cx, "cy": cy, "rad": rad, "grid": grid, "hl": hl})
+    x0, y0, gw, gh, cu = _g("gx0"), _g("gy0"), _g("gbw"), _g("gbh"), _g("cu")
+    xin = "(u>=0&&u<=1)"
+    yin = "(y+0.5>=%s&&y+0.5<=%s+%s)" % (y0, y0, gh)
+    line_e = "clamp(1.8-abs(y+0.5-(%s+fe*%s)),0,1)*%s" % (y0, gh, xin)
+    line_r = "clamp(1.4-abs(y+0.5-(%s+fr*%s)),0,1)*%s*0.5" % (y0, gh, xin)
+    border = ("((abs(x+0.5-%(x0)s)<1||abs(x+0.5-%(x0)s-%(gw)s)<1)&&%(yin)s||(abs(y+0.5-%(y0)s)<1||abs(y+0.5-%(y0)s-%(gh)s)<1)&&%(xin)s)*0.6"
+              % {"x0": x0, "y0": y0, "gw": gw, "gh": gh, "yin": yin, "xin": xin})
+    marker = "clamp(1.4-abs(x+0.5-(%s+%s*%s)),0,1)*%s" % (x0, cu, gw, yin)
+    box = "(%s&&%s)*0.55" % (xin, yin)
+    on = "parent.ovGraph"
+    b = ("""
+push $src
+Expression {
+ temp_name0 u
+ temp_expr0 {(x+0.5-%(x0)s)/%(gw)s}
+ temp_name1 tf
+ temp_expr1 {%(fst)s+u*(%(lst)s-%(fst)s)}
+ temp_name2 fr
+ temp_expr2 {clamp(parent.focus(tf),0,1)}
+ temp_name3 fe
+ temp_expr3 {pow(fr,parent.focusCurve)}
+ expr0 {clamp(%(le)s+%(lr)s+%(bd)s+%(mk)s*0.3,0,1)*%(on)s}
+ expr1 {clamp(%(le)s*0.85+%(lr)s+%(bd)s+%(mk)s,0,1)*%(on)s}
+ expr2 {clamp(%(le)s*0.2+%(lr)s+%(bd)s+%(mk)s,0,1)*%(on)s}
+ expr3 {max(%(box)s,max(%(le)s,max(%(lr)s,max(%(bd)s,%(mk)s))))*%(on)s}
+ name fbOvB
+}
+set ovB [stack 0]
+""" % {"x0": x0, "gw": gw, "fst": _g("fst"), "lst": _g("lst"), "le": line_e, "lr": line_r, "bd": border, "mk": marker,
+       "box": box, "on": on})
+    return a + b
 
 
 def _kernel_tcl(lv):
@@ -327,10 +403,30 @@ Expression {
  name fbViewMap
 }
 set viewMap [stack 0]
+%(overlay)s
+push $ovA
+push $result
+Merge2 {
+ inputs 2
+ operation over
+ mix {{parent.overlayMix}}
+ name fbOvMergeA
+}
+set ovm [stack 0]
+push $ovB
+push $ovm
+Merge2 {
+ inputs 2
+ operation over
+ mix {{parent.overlayMix}}
+ name fbOvMergeB
+}
+set overlay [stack 0]
+push $overlay
 push $viewMap
 push $result
 Switch {
- inputs 2
+ inputs 3
  which {{parent.outputMode}}
  name fbPick
 }
@@ -347,7 +443,7 @@ Merge2 {
  name finalMerge
 }
 Output { name Output1 }
-""" % {"temps": _dxdy(), "ax": _g("ax"), "ay": _g("ay")})
+""" % {"temps": _dxdy(), "ax": _g("ax"), "ay": _g("ay"), "overlay": _overlay_tcl()})
     return "\n".join(parts)
 
 
@@ -421,7 +517,21 @@ def _add_knobs(group, width, height, nk=None):
                            "On: the Depth input holds 1/distance, the usual Nuke Z-depth. Off: it holds the distance itself.")
 
     out = _enum(nk, "outputMode", "Output", VIEWS, 0,
-                "Bulge Map: the read displacement (0.5 grey = none, 50 px per unit), for checking the pivot and radius.")
+                "Bulge Map: the read displacement (0.5 grey = none, 50 px per unit). Overlay: the result with the bulge "
+                "grid, radius ring, pivot cross and rack graph drawn over it (the switches below pick which).")
+    ov_grid = _bool_knob(nk, "ovGrid", "Show Grid", True,
+                         "Overlay: a grid bent by the bulge. Lines spread apart where the bulge magnifies, so you see its "
+                         "width and height.")
+    ov_rad = _bool_knob(nk, "ovRadius", "Show Radius and Pivot", True,
+                        "Overlay: the ring where the bulge fades to nothing and a cross on the pivot.")
+    ov_graph = _bool_knob(nk, "ovGraph", "Show Rack Graph", True,
+                          "Overlay: the Focus curve over the frame range in the corner, raw in grey and with the Focus "
+                          "Curve applied in yellow, with the current frame in cyan.")
+    ov_full = _bool_knob(nk, "ovFull", "Grid at Full Focus", True,
+                         "On: the grid and ring show the bulge at Focus 1, whatever the current Focus, so you can set the "
+                         "radius, width and height without racking. Off: they follow the current Focus, like the result.")
+    ov_space = _double(nk, "gridSpacing", "Grid Spacing", 8.0, 400.0, d["gridSpacing"], "Overlay: the grid spacing in plate px.")
+    ov_mix = _double(nk, "overlayMix", "Overlay Opacity", 0.0, 1.0, d["overlayMix"], "How strongly the overlay is drawn.")
     filt = _enum(nk, "fbFilter", "Filter", FILTERS, 2, "Resampling filter of the warp.")
     inv = nk.Boolean_Knob("invertMask", "Invert Mask")
     inv.setValue(False)
@@ -430,7 +540,7 @@ def _add_knobs(group, width, height, nk=None):
     knobs = [nk.Tab_Knob("tabBulge", "Breathing"), focus, curve, enable, pivot, radius, bw, bh,
              nk.Tab_Knob("tabDefocus", "Defocus"), def_on, drive, size, shape, blades, rot, stretch, fdist, edist,
              depth_use, depth_inv,
-             nk.Tab_Knob("tabOut", "Output"), out, filt, inv, mix,
+             nk.Tab_Knob("tabOut", "Output"), out, ov_grid, ov_rad, ov_graph, ov_full, ov_space, ov_mix, filt, inv, mix,
              nk.Text_Knob("creditDivider", "", ""), credit]
     for k in knobs:
         group.addKnob(k)
