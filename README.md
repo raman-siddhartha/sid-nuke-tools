@@ -263,7 +263,7 @@ Focus Breathing (sid_focus_breathing.py)
 ----------------------------------------
 Makes an element swell the way a plate does on a rack focus, so an added
 element (a sign on a tower, for example) follows the far element when it
-balloons. Source (input 0) and an optional Mask (input 1).
+balloons. Source (input 0); Mask, Bokeh and Depth are optional inputs.
 
 - Focus: 0 = at rest, 1 = fully racked. Keyframe it along the rack.
 - Focus Curve: Focus is raised to this power (1 = linear).
@@ -271,4 +271,9 @@ balloons. Source (input 0) and an optional Mask (input 1).
 - Bulge Width / Bulge Height: how much the centre is magnified along each axis
   at Focus 1. Negative values squeeze.
 - Output > Bulge Map shows the read displacement (0.5 grey = none).
-Every value can be animated.
+
+Defocus tab: Blur Drive = Focus (blur = Blur Size x Focus) or Distance (blur from
+Focus Distance and Element Distance). Bokeh Shape: Disc, Polygon (Blades, Blade
+Rotation), Anamorphic Oval (Oval Stretch) or Custom Image (the Bokeh input). A
+Depth input with Use Depth Input sets the blur per pixel (Distance drive only).
+Inputs: Source, Mask, Bokeh, Depth. Every value can be animated.
