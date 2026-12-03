@@ -54,6 +54,12 @@ child, placed where the mouse is). Right: the other Connect actions. Tab
 switches column. Registered by menu.py as Nodes > Sid > Connect.
 
 - Create Child and Add to Favourites buttons on every Connect node.
+- A Connect node that has a wire never loses it: if the saved source name no
+  longer matches (the source was renamed), the name follows the wire. A node
+  with no source shows NOT CONNECTED in bold on a red tile, and a render stops
+  with an error naming every unwired Connect node. For the farm, init.py (the
+  repo's, or yours) must import connect_node and call
+  connect_node.install_render_check().
 - List All Connects: one group per parent with its children below; Broken
   Nodes filters it; Repair Selected / Repair All Broken re-wire a child to the
   parent with its UUID.

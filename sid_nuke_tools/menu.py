@@ -18,6 +18,7 @@ sid_focus_breathing.install_menu()
 
 import nuke
 import connect_node
+connect_node.install_render_check()
 _cm = nuke.menu('Nodes').addMenu('Sid', icon=None).addMenu('Connect')
 _cm.addCommand('Quick Connect', connect_node.quick_connect, 'ctrl+Tab', shortcutContext=2)
 _cm.addCommand('Connect Selected Node', connect_node.make_on_selected)

@@ -9,8 +9,10 @@ import uuid
 
 import nuke
 
-# Live label on the node in the DAG. Falls back to "nothing" when disconnected.
-LABEL = "Connected to [if {[catch {value input0.name} r]} {set r nothing}; set r]"
+# Live label on the node in the DAG. A node with no input shows NOT CONNECTED in bold. It is a plain
+# label expression, so it stays right with no callback, in a loaded script or a pasted one.
+LABEL = ("[if {[catch {value input0.name} r]} {set r \"<b>NOT CONNECTED</b>\"} "
+         "else {set r \"Connected to $r\"}; set r]")
 
 CONNECT_COLOR = 0x1fb8c800   # teal, connected
 DUMMY_COLOR = 0xf0901800     # orange, connected dummy
@@ -60,8 +62,8 @@ def describe(node):
 #   parent / dummy: wired to the node named in connectNode (the real source, or a dummy). A wire
 #          put on it afterwards to a node with the same name apart from its number (a paste that
 #          copied the source along and renamed Read21 to Read22) is kept and the name follows it.
-#          Any other wire (a paste that did not copy the source wires the copy to the selection)
-#          is put back on the named node.
+#          Any other wire to a node other than the named one is put back on the named node.
+#          When the named node does not exist, the wire is never cut: the name follows the wire.
 #   child: wired to the parent that has its UUID. A wire to a parent (or dummy) is taken as it
 #          is and the child adopts that UUID; any other wire (nothing, another child, a real node:
 #          what a paste does) is put right by name, then by UUID. The whole-graph search for the
@@ -118,8 +120,13 @@ else:
             n['connectNode'].setValue(cur.name())
     if target is not None and target.fullName() == me:
         target = None
-    if (target is None) != (cur is None) or (target is not None and cur.fullName() != target.fullName()):
-        n.setInput(0, target)
+    if target is not None:
+        if cur is None or cur.fullName() != target.fullName():
+            n.setInput(0, target)
+    elif cur is not None and name != cur.name():
+        # The saved name matches no node (the source was renamed, or the node was pasted or loaded
+        # where that name does not exist). A wire that is there is never cut: the name follows it.
+        n['connectNode'].setValue(cur.name())
 """
 
 # Typing in the Name field renames the whole group (the parent and all its children).
@@ -1788,9 +1795,37 @@ def upgrade(n):
     colour = hex(role_color(n, CONNECT_COLOR))
     n['knobChanged'].setValue(CALLBACK.replace('OK_COLOR', colour))
     n['updateUI'].setValue(UPDATE)
+    n['label'].setValue(node_label(n.Class() == 'Dot', is_dummy(n)))
     for name, code in BUTTON_CODE.items():
         if name in n.knobs():
             n[name].setCommand(code)
+
+
+_render_check_installed = False
+
+
+def disconnected_connects():
+    # Every Connect node, in the root and inside Groups, that leads to no real source: no wire, or a
+    # chain of Connect nodes that ends nowhere. Such a node passes nothing on, so a render is blank.
+    return [x for x in nuke.allNodes(recurseGroups=True) if 'connectNode' in x.knobs() and not describe(x)[1]]
+
+
+def check_before_render():
+    # Registered as a before-render callback: stops a render, naming the nodes, instead of letting it
+    # write blank frames.
+    bad = disconnected_connects()
+    if bad:
+        names = ', '.join(x.fullName() for x in bad[:20]) + (' ...' if len(bad) > 20 else '')
+        raise RuntimeError('Render stopped: %d Connect node(s) have no source: %s. '
+                           'Wire them (Pick Selected Node) or delete them.' % (len(bad), names))
+
+
+def install_render_check():
+    # The farm needs this module in its plugin path and `import connect_node` in init.py.
+    global _render_check_installed
+    if not _render_check_installed:
+        nuke.addBeforeRender(check_before_render)
+        _render_check_installed = True
 
 
 @undoable('Update Connect nodes')
