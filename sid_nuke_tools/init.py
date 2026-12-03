@@ -9,5 +9,8 @@ for _folder in ("match", "edge", "lens_flare", "connect", "focus"):
     nuke.pluginAddPath(os.path.join(_HERE, _folder))
 
 # Connect: stop a render when a Connect node has no source (also on the farm).
-import connect_node  # noqa: E402
-connect_node.install_render_check()
+try:
+    import connect_node  # noqa: E402
+    connect_node.install_render_check()
+except ImportError:
+    pass

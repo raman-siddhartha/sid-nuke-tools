@@ -1807,13 +1807,39 @@ _render_check_installed = False
 def disconnected_connects():
     # Every Connect node, in the root and inside Groups, that leads to no real source: no wire, or a
     # chain of Connect nodes that ends nowhere. Such a node passes nothing on, so a render is blank.
-    return [x for x in nuke.allNodes(recurseGroups=True) if 'connectNode' in x.knobs() and not describe(x)[1]]
+    return [x for x in every_connect() if not describe(x)[1]]
+
+
+def every_connect():
+    # Every Connect node of the script, in the root and inside Groups. A node needs all three identity
+    # knobs, so a node of another tool that has a knob of the same name is left alone.
+    return [x for x in nuke.allNodes(recurseGroups=True)
+            if all(k in x.knobs() for k in ('connectNode', 'connectUUID', 'connectRole'))]
+
+
+def check_all_connects():
+    # Menu / Ctrl+Tab command: reports every Connect node that has no source, wherever it is.
+    total = len(every_connect())
+    bad = disconnected_connects()
+    if not total:
+        nuke.message('No Connect nodes in this script.')
+    elif not bad:
+        nuke.message('All %d Connect node(s) are connected.' % total)
+    else:
+        listing = [x.fullName() + '  (' + describe(x)[0] + ')' for x in bad]
+        nuke.message('%d of %d Connect node(s) have no source:' % (len(bad), total) + chr(10) * 2 + chr(10).join(listing))
 
 
 def check_before_render():
     # Registered as a before-render callback: stops a render, naming the nodes, instead of letting it
     # write blank frames.
-    bad = disconnected_connects()
+    try:
+        bad = disconnected_connects()
+    except Exception:
+        # The check itself must never stop a render it does not understand.
+        import traceback
+        traceback.print_exc()
+        return
     if bad:
         names = ', '.join(x.fullName() for x in bad[:20]) + (' ...' if len(bad) > 20 else '')
         raise RuntimeError('Render stopped: %d Connect node(s) have no source: %s. '
@@ -2002,6 +2028,7 @@ ACTIONS = [
     ('Create Dummy Node', lambda: make_node(dummy=True)),
     ('List All Connects', list_all),
     ('Broken Nodes', list_broken),
+    ('Check All Connect Nodes', check_all_connects),
     ('Repair All Broken', repair_all_broken),
     ('Tidy', tidy),
     ('Favourites Panel', favourites_panel),
