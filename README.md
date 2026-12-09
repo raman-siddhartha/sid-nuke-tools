@@ -60,14 +60,14 @@ switches column. Registered by menu.py as Nodes > Sid > Connect.
   with an error naming every unwired Connect node. For the farm, init.py (the
   repo's, or yours) must import connect_node and call
   connect_node.install_render_check().
-- Check All Connect Nodes (Ctrl+Tab, right column) lists every Connect node that has
+- Check All Connect Nodes (top of the Ctrl+Tab right column, bold; Shift+Alt+C) lists every Connect node that has
   no source, in the script and inside Groups. The render check only looks at nodes
   that carry all of Connect's own identity knobs and never stops a render on an
   error of its own.
 - List All Connects: one group per parent with its children below; Broken
   Nodes filters it; Repair Selected / Repair All Broken re-wire a child to the
   parent with its UUID.
-- Tidy works on any selected nodes: align them on a row and / or a column,
+- Tidy (Shift+Alt+T) works on any selected nodes: align them on a row and / or a column,
   space them with equal gaps between the first and last, never overlap, and
   optionally wrap them in a Backdrop. Open Source Properties opens the
   properties of any selected node (a Connect opens its real source).

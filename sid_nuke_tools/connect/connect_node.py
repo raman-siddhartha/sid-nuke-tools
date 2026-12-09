@@ -196,6 +196,18 @@ if not done:
         pass
 """
 
+# onCreate: a pasted or loaded node is wired as soon as it exists (see connect_node.after_create).
+CREATE = """
+try:
+    import connect_node
+    connect_node.after_create(nuke.thisNode())
+except ImportError:
+    pass
+except Exception:
+    import traceback
+    traceback.print_exc()
+"""
+
 PICK_SELECTED = """
 n = nuke.thisNode()
 sel = [x for x in nuke.selectedNodes() if x.fullName() != n.fullName()]
@@ -844,6 +856,7 @@ def make_node(dummy=False, source=None, pos=None, base=None):
     ok_color = DUMMY_COLOR if dummy else (CHILD_COLOR if is_child else CONNECT_COLOR)
     n['knobChanged'].setValue(CALLBACK.replace('OK_COLOR', hex(ok_color)))
     n['updateUI'].setValue(UPDATE)
+    n['onCreate'].setValue(CREATE)
 
     if source is not None:
         # Same two steps as the Pick Selected Node button.
@@ -1228,16 +1241,62 @@ def tidy():
 _UPDATE_CODE = compile(CALLBACK.replace('OK_COLOR', hex(CONNECT_COLOR)), '<connect update>', 'exec')
 
 
-def on_update():
-    # Called by a Connect node's updateUI until the node has been settled: the node does what its
-    # callback does for any change (wire to its source or parent, take its children, show its state),
-    # then the marker is set so this is not called again for this copy of the node. The code is
-    # compiled once, here, not on every UI event.
-    node = nuke.thisNode()
-    exec(_UPDATE_CODE, {'nuke': nuke})
+class _AsNode(object):
+    # The nuke module as the node's callback code sees it when it is run for `node` outside a Nuke
+    # callback: thisNode() is that node and no knob is changing. Everything else is Nuke's own.
+    def __init__(self, node):
+        self._node = node
+
+    def thisNode(self):
+        return self._node
+
+    def thisKnob(self):
+        raise ValueError('no knob is changing')
+
+    def __getattr__(self, name):
+        return getattr(nuke, name)
+
+
+def on_update(node=None):
+    # Called by a Connect node's updateUI (node is None: nuke.thisNode()) or by after_create, until the
+    # node has been settled: the node does what its callback does for any change (wire to its source or
+    # parent, take its children, show its state), then the marker is set so this is not called again for
+    # this copy of the node. The code is compiled once, here, not on every UI event.
+    if node is None:
+        node = nuke.thisNode()
+        module = nuke
+    else:
+        module = _AsNode(node)
+    exec(_UPDATE_CODE, {'nuke': module})
     ensure_ids(node)
     if not node['connectChecked'].value():
         node['connectChecked'].setValue('1')
+
+
+def _settle_created(node):
+    # Runs once the paste or load that made the node has finished (its name, wire and knobs are final).
+    try:
+        node.fullName()
+    except ValueError:
+        return      # the node is already gone (undone, deleted)
+    have = node.knobs()
+    if 'connectRole' not in have or 'connectUUID' not in have:
+        return
+    if 'connectChecked' in have and node['connectChecked'].value():
+        return
+    try:
+        on_update(node)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+
+
+def after_create(node):
+    # The node's onCreate. A pasted node gets no knob events, so nothing would wire a copied child until
+    # its panel was opened; this wires it as soon as the paste is done. Only in the interface: a script
+    # loaded in a terminal keeps the wires it was saved with.
+    if nuke.GUI:
+        nuke.executeDeferred(_settle_created, (node,))
 
 
 def refresh_display(n, ok_color):
@@ -1795,6 +1854,7 @@ def upgrade(n):
     colour = hex(role_color(n, CONNECT_COLOR))
     n['knobChanged'].setValue(CALLBACK.replace('OK_COLOR', colour))
     n['updateUI'].setValue(UPDATE)
+    n['onCreate'].setValue(CREATE)
     n['label'].setValue(node_label(n.Class() == 'Dot', is_dummy(n)))
     for name, code in BUTTON_CODE.items():
         if name in n.knobs():
@@ -1918,6 +1978,11 @@ def quick_connect():
     for index, (label, _func) in enumerate(actions):
         item = QtWidgets.QListWidgetItem(label)
         item.setData(QtCore.Qt.UserRole, index)
+        if label == CHECK_LABEL:
+            bold = item.font()
+            bold.setBold(True)
+            item.setFont(bold)
+            item.setForeground(QtGui.QBrush(QtGui.QColor(255, 110, 90)))
         menu_list.addItem(item)
     right.addWidget(menu_list)
     layout.addLayout(right, 2)
@@ -2022,13 +2087,15 @@ FAV_ROW = '<favourites>'
 FAV_ADD = '<add favourite>'
 
 
+CHECK_LABEL = 'Check All Connect Nodes'
+
 ACTIONS = [
     ('Quick Connect (Ctrl+Tab)', quick_connect),
+    (CHECK_LABEL, check_all_connects),
     ('Connect Selected Node', make_on_selected),
     ('Create Dummy Node', lambda: make_node(dummy=True)),
     ('List All Connects', list_all),
     ('Broken Nodes', list_broken),
-    ('Check All Connect Nodes', check_all_connects),
     ('Repair All Broken', repair_all_broken),
     ('Tidy', tidy),
     ('Favourites Panel', favourites_panel),
