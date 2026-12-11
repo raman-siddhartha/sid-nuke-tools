@@ -1299,6 +1299,27 @@ def after_create(node):
         nuke.executeDeferred(_settle_created, (node,))
 
 
+def _created_anywhere():
+    # Global onCreate (see install_create_hook): the same as a Connect node's own onCreate, for nodes
+    # that do not carry it (made before it existed, or copied from such a node).
+    n = nuke.thisNode()
+    have = n.knobs()
+    if 'connectRole' in have and 'connectUUID' in have and 'connectNode' in have:
+        after_create(n)
+
+
+_create_hook_installed = False
+
+
+def install_create_hook():
+    # Menu: wires a pasted Connect node whatever version it was made with, so no node needs updating.
+    global _create_hook_installed
+    if not _create_hook_installed:
+        nuke.addOnCreate(_created_anywhere, nodeClass='NoOp')
+        nuke.addOnCreate(_created_anywhere, nodeClass='Dot')
+        _create_hook_installed = True
+
+
 def refresh_display(n, ok_color):
     # The info line, tile colour and remembered source of one Connect node. Writes only what changed.
     info, ok = describe(n)
