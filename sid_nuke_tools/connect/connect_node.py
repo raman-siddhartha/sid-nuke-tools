@@ -723,9 +723,10 @@ def top_z_order():
         return 1
 
 
-def roomy_backdrop(nodes, label, z_order):
-    # A Backdrop over `nodes` sized by roomy_rect, drawn at z_order, with its own random colour. Made with TCL.
-    fill, ink = backdrop_colours()
+def roomy_backdrop(nodes, label, z_order, colours=None):
+    # A Backdrop over `nodes` sized by roomy_rect, drawn at z_order. Made with TCL. colours = (fill, ink);
+    # without it the Backdrop gets its own random colour.
+    fill, ink = colours or backdrop_colours()
     left = min(x.xpos() for x in nodes)
     top = min(x.ypos() for x in nodes)
     right = max(x.xpos() + x.screenWidth() for x in nodes)
@@ -737,12 +738,17 @@ def roomy_backdrop(nodes, label, z_order):
              % (xpos, ypos, width, height, text, fill, ink, z_order))
 
 
-def tidy_backdrops(reads, others, label, by_version=True):
+def tidy_backdrops(reads, others, label, by_version=True, colours=None):
     # Tidy's "Wrap in Backdrop". Every Read in `reads` gets a Backdrop of its own, titled with the version
     # in its file path (the Read's name when the path has none), or with `label` when by_version is off.
     # The nodes in `others` share one Backdrop with `label`. All are drawn over the Backdrops already in
-    # the graph.
+    # the graph. colours = {} keeps each Backdrop's colour from one call to the next (a preview that is
+    # rebuilt keeps its colours); without it every Backdrop gets a new random one.
     z = top_z_order()
+
+    def pick(key):
+        return None if colours is None else colours.setdefault(key, backdrop_colours())
+
     for x in reads:
         title = label
         if by_version:
@@ -750,10 +756,10 @@ def tidy_backdrops(reads, others, label, by_version=True):
                 title = version_of(x['file'].value()) or x.name()
             except Exception:
                 title = x.name()
-        roomy_backdrop([x], title, z)
+        roomy_backdrop([x], title, z, pick(('read', x.name())))
         z += 1
     if others:
-        roomy_backdrop(others, label, z)
+        roomy_backdrop(others, label, z, pick(('others',)))
 
 
 def clean_name(text):
@@ -1252,6 +1258,22 @@ def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, ga
     return [(q[0], q[1]) for q in pos]
 
 
+def fit_dialog():
+    # Resizes the modal dialog that is open to the knobs showing now, so knobs shown or hidden after it
+    # opened (Tidy's Backdrop options) neither push the rest out of view nor leave empty space.
+    try:
+        from PySide6 import QtWidgets
+    except ImportError:
+        try:
+            from PySide2 import QtWidgets
+        except ImportError:
+            return
+    dialog = QtWidgets.QApplication.activeModalWidget()
+    if dialog is not None:
+        dialog.setMinimumSize(0, 0)
+        dialog.adjustSize()
+
+
 def tidy_kind(is_read, in_backdrop, in_selected_backdrop, wanted):
     # What Wrap in Backdrop does for one tidied node: 'read' (a Backdrop of its own), 'plain' (shares the
     # one Backdrop of the other nodes) or 'none' (no new Backdrop). A Read already inside a Backdrop gets
@@ -1375,6 +1397,9 @@ def tidy():
         nuke.message('No nodes selected.')
         return
     import nukescripts
+    preview = nuke.Boolean_Knob('livePreview', 'Live Preview')
+    preview.setValue(False)
+    preview.setTooltip('Shows the result in the graph while you change the options. Off: nothing moves until OK.')
     h_align = nuke.Enumeration_Knob('hAlign', 'Horizontal align (one row)', ['Off', 'Top', 'Centre', 'Bottom'])
     v_align = nuke.Enumeration_Knob('vAlign', 'Vertical align (one column)', ['Off', 'Left', 'Centre', 'Right'])
     h_space = nuke.Double_Knob('hSpace', 'Horizontal spacing')
@@ -1430,13 +1455,47 @@ def tidy():
     held = [(back, group) for back, group in held if group]
     groups = [group for _, group in held]
 
+    colours = {}
+    previews = []           # the Backdrops Wrap in Backdrop has made so far (rebuilt on every change)
+    saved = [(back, (back.xpos(), back.ypos(), back['bdwidth'].value(), back['bdheight'].value()))
+             for back, _ in held]
+
+    def clear_previews():
+        while previews:
+            try:
+                nuke.delete(previews.pop())
+            except Exception:
+                pass
+
     def layout():
-        # The nodes laid out again from where they started. With Wrap on, what is spaced and kept from
-        # overlapping is the Backdrop each unit will get, and the nodes move with their Backdrop.
+        # Everything laid out again from where it started, as it will be left: the nodes, the selected
+        # Backdrops resized to fit them, and (with Wrap on) the Backdrops made for the Reads and the rest.
+        # With Wrap on, what is spaced and kept from overlapping is the Backdrop each unit will get, and
+        # the nodes move with their Backdrop.
         placed = tidy_layout(rects, kinds(), groups, wrap.value(), h_align.value(), v_align.value(),
                              round(h_space.value()), round(v_space.value()), mirror.value())
         for node, (x, y) in zip(nodes, placed):
             node.setXYpos(int(round(x)), int(round(y)))
+        for back, group in held:
+            fit_backdrop(back, [nodes[i] for i in group])
+        clear_previews()
+        if wrap.value():
+            known = set(x.fullName() for x in nuke.allNodes('BackdropNode'))
+            kind = kinds()
+            tidy_backdrops([x for x, k in zip(nodes, kind) if k == 'read'],
+                           [x for x, k in zip(nodes, kind) if k == 'plain'],
+                           label.value(), by_version.value(), colours)
+            previews.extend(x for x in nuke.allNodes('BackdropNode') if x.fullName() not in known)
+
+    def restore():
+        # The graph as it was when Tidy was opened: nodes and selected Backdrops back, previews gone.
+        clear_previews()
+        for node, r in zip(nodes, rects):
+            node.setXYpos(int(round(r[0])), int(round(r[1])))
+        for back, (x, y, w, h) in saved:
+            back.setXYpos(x, y)
+            back['bdwidth'].setValue(w)
+            back['bdheight'].setValue(h)
 
     def show():
         # The Backdrop options show only while Wrap in Backdrop is ticked, each one under the one before.
@@ -1447,32 +1506,34 @@ def tidy():
         pick.setVisible(on and bool(sitting) and ask.value())
         for knob in picks.values():
             knob.setVisible(on and ask.value() and pick.value())
+        try:
+            fit_dialog()
+            nuke.executeDeferred(fit_dialog)    # again once the dialog has laid out the knobs
+        except Exception:
+            pass
 
     class TidyPanel(nukescripts.PythonPanel):
-        # Every change to an align, spacing or wrap knob lays the nodes out again, so the graph follows
-        # the sliders while the dialog is open.
+        # With Live Preview on, every change lays everything out again, so the graph follows the options
+        # while the dialog is open. With it off nothing moves until OK.
         def knobChanged(self, knob):
-            if knob.name() in ('hAlign', 'vAlign', 'hSpace', 'vSpace', 'mirror', 'wrap') or knob.name() in extra_names:
-                layout()
+            if knob.name() in ('hAlign', 'vAlign', 'hSpace', 'vSpace', 'mirror', 'wrap', 'byVersion',
+                               'backdropLabel', 'livePreview') or knob.name() in extra_names:
+                if preview.value():
+                    layout()
+                elif knob.name() == 'livePreview':
+                    restore()
                 show()
 
     panel = TidyPanel('Tidy %d selected node(s)' % len(nodes))
-    for knob in (h_align, v_align, h_space, v_space, mirror, wrap, by_version, label):
+    for knob in (preview, h_align, v_align, h_space, v_space, mirror, wrap, by_version, label):
         panel.addKnob(knob)
     for knob in extra:
         panel.addKnob(knob)
     show()
     if not panel.showModalDialog():
-        for node, r in zip(nodes, rects):
-            node.setXYpos(int(round(r[0])), int(round(r[1])))
+        restore()
         return
-    if wrap.value():
-        layout()        # the Backdrops must not overlap, even when no knob was touched
-        kind = kinds()
-        tidy_backdrops([x for x, k in zip(nodes, kind) if k == 'read'],
-                       [x for x, k in zip(nodes, kind) if k == 'plain'], label.value(), by_version.value())
-    for back, group in held:
-        fit_backdrop(back, [nodes[i] for i in group])
+    layout()            # what the preview shows, or (with Live Preview off) the result for the first time
 
 
 _UPDATE_CODE = compile(CALLBACK.replace('OK_COLOR', hex(CONNECT_COLOR)), '<connect update>', 'exec')

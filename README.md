@@ -74,7 +74,8 @@ switches column. Registered by menu.py as Nodes > Sid > Connect.
   2x the height of what it wraps and is drawn over the other Backdrops; Backdrops
   are spaced so they never overlap, and a Read already inside a Backdrop only gets
   one if you ask). Select Backdrops to tidy the nodes inside each (they stay in their own
-  Backdrop); each is resized to fit, then the Backdrops are aligned and spaced as units. Open Source Properties opens the
+  Backdrop); each is resized to fit, then the Backdrops are aligned and spaced as units.
+  Live Preview (off by default) shows the result, Backdrops included, while you change options. Open Source Properties opens the
   properties of any selected node (a Connect opens its real source).
 - Maintenance > Update Old Connect Nodes brings nodes made by earlier versions
   up to date (run it once on an old script).
