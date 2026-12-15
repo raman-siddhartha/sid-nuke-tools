@@ -697,6 +697,66 @@ def backdrop_around(nodes, label):
              % (left - 30, top - 70, right - left + 60, bottom - top + 100, text, fill, ink))
 
 
+_VERSION = re.compile(r'(?<![A-Za-z0-9])[vV]\d{1,4}(?![A-Za-z0-9])')
+
+
+def version_of(path):
+    # The last version in a file path, as written there (v1, v001, V0001), or '' when there is none.
+    found = _VERSION.findall(path or '')
+    return found[-1] if found else ''
+
+
+def roomy_rect(left, top, right, bottom):
+    # (xpos, ypos, width, height) of a Backdrop around a box: at least 3 times its width and 2 times its
+    # height, the box centred across and with 70 px above it for the title. Never smaller than the
+    # snug fit (30 px each side).
+    width = max(3 * (right - left), right - left + 60)
+    height = max(2 * (bottom - top), bottom - top + 30) + 70
+    return (left - (width - (right - left)) // 2, top - 70, width, height)
+
+
+def top_z_order():
+    # One above the highest z-order of the Backdrops already in the graph, so a new one is drawn over them.
+    try:
+        return max([int(x['z_order'].value()) for x in nuke.allNodes('BackdropNode')] + [0]) + 1
+    except Exception:
+        return 1
+
+
+def roomy_backdrop(nodes, label, z_order):
+    # A Backdrop over `nodes` sized by roomy_rect, drawn at z_order, with its own random colour. Made with TCL.
+    fill, ink = backdrop_colours()
+    left = min(x.xpos() for x in nodes)
+    top = min(x.ypos() for x in nodes)
+    right = max(x.xpos() + x.screenWidth() for x in nodes)
+    bottom = max(x.ypos() + x.screenHeight() for x in nodes)
+    xpos, ypos, width, height = roomy_rect(left, top, right, bottom)
+    text = ''.join(('\\' + c) if c in '\\"$[]' else c for c in label)
+    nuke.tcl('BackdropNode {xpos %d ypos %d bdwidth %d bdheight %d label "%s" note_font_size 40 '
+             'tile_color 0x%08x note_font_color 0x%08x z_order %d selected false}'
+             % (xpos, ypos, width, height, text, fill, ink, z_order))
+
+
+def tidy_backdrops(nodes, label):
+    # Tidy's "Wrap in Backdrop". Every Read gets a Backdrop of its own, titled with the version in its file
+    # path (the Read's name when the path has none). The other nodes share one Backdrop with `label`.
+    # All are drawn over the Backdrops already in the graph.
+    z = top_z_order()
+    others = []
+    for x in nodes:
+        if x.Class() != 'Read':
+            others.append(x)
+            continue
+        try:
+            title = version_of(x['file'].value())
+        except Exception:
+            title = ''
+        roomy_backdrop([x], title or x.name(), z)
+        z += 1
+    if others:
+        roomy_backdrop(others, label, z)
+
+
 def clean_name(text):
     # A node name from what was typed: letters, digits and underscores, anything else becomes an underscore.
     text = re.sub(r'[^A-Za-z0-9_]+', '_', (text or '').strip()).strip('_')
@@ -1235,7 +1295,7 @@ def tidy():
         place([(r[0], r[1]) for r in rects])
         return
     if wrap.value():
-        backdrop_around(nodes, label.value())
+        tidy_backdrops(nodes, label.value())
 
 
 _UPDATE_CODE = compile(CALLBACK.replace('OK_COLOR', hex(CONNECT_COLOR)), '<connect update>', 'exec')

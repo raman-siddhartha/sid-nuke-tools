@@ -69,7 +69,9 @@ switches column. Registered by menu.py as Nodes > Sid > Connect.
   parent with its UUID.
 - Tidy (Shift+Alt+T) works on any selected nodes: align them on a row and / or a column,
   space them with equal gaps between the first and last, never overlap, and
-  optionally wrap them in a Backdrop. Open Source Properties opens the
+  optionally wrap them in a Backdrop (each Read gets its own, titled with the
+  version in its file path, e.g. v003; every Backdrop is at least 3x the width and
+  2x the height of what it wraps and is drawn over the other Backdrops). Open Source Properties opens the
   properties of any selected node (a Connect opens its real source).
 - Maintenance > Update Old Connect Nodes brings nodes made by earlier versions
   up to date (run it once on an old script).
