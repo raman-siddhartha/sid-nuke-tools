@@ -737,21 +737,20 @@ def roomy_backdrop(nodes, label, z_order):
              % (xpos, ypos, width, height, text, fill, ink, z_order))
 
 
-def tidy_backdrops(nodes, label):
-    # Tidy's "Wrap in Backdrop". Every Read gets a Backdrop of its own, titled with the version in its file
-    # path (the Read's name when the path has none). The other nodes share one Backdrop with `label`.
-    # All are drawn over the Backdrops already in the graph.
+def tidy_backdrops(reads, others, label, by_version=True):
+    # Tidy's "Wrap in Backdrop". Every Read in `reads` gets a Backdrop of its own, titled with the version
+    # in its file path (the Read's name when the path has none), or with `label` when by_version is off.
+    # The nodes in `others` share one Backdrop with `label`. All are drawn over the Backdrops already in
+    # the graph.
     z = top_z_order()
-    others = []
-    for x in nodes:
-        if x.Class() != 'Read':
-            others.append(x)
-            continue
-        try:
-            title = version_of(x['file'].value())
-        except Exception:
-            title = ''
-        roomy_backdrop([x], title or x.name(), z)
+    for x in reads:
+        title = label
+        if by_version:
+            try:
+                title = version_of(x['file'].value()) or x.name()
+            except Exception:
+                title = x.name()
+        roomy_backdrop([x], title, z)
         z += 1
     if others:
         roomy_backdrop(others, label, z)
@@ -1169,7 +1168,8 @@ def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, ga
     #   done first, in place: the selection's box stays where it is and every node keeps its own size.
     #   h_align: Top / Centre / Bottom puts the nodes on one horizontal line (same Y).
     #   v_align: Left / Centre / Right puts them on one vertical line (same X).
-    #   h_space / v_space: 0 leaves that axis alone; above 0 every gap between neighbouring nodes along
+    #   h_space / v_space (ignored along an axis the other alignment has fixed: not h_space with a column,
+    #   not v_space with a row): 0 leaves that axis alone; above 0 every gap between neighbouring nodes along
     #   it is made exactly that wide (never less than gap) and the group stays centred on where it was,
     #   so the first and last node move. h_space works on each row of nodes on its own (a row = nodes
     #   whose heights overlap), centred on that row, so a row spreads both left and right of its centre.
@@ -1219,6 +1219,8 @@ def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, ga
     for axis, size, space in ((0, width, h_space), (1, height, v_space)):
         if space <= 0 or n < 2:
             continue
+        if (axis == 0 and v_align != 'Off') or (axis == 1 and h_align != 'Off'):
+            continue        # a column cannot be spread sideways, nor a row up and down: the alignment wins
         space = max(float(space), float(gap))
         for line in (_rows(pos, height) if axis == 0 else [list(range(n))]):
             order = sorted(line, key=lambda i: pos[i][axis])
@@ -1250,11 +1252,87 @@ def tidy_positions(rects, h_align='Off', v_align='Off', h_space=0, v_space=0, ga
     return [(q[0], q[1]) for q in pos]
 
 
+def tidy_kind(is_read, in_backdrop, in_selected_backdrop, wanted):
+    # What Wrap in Backdrop does for one tidied node: 'read' (a Backdrop of its own), 'plain' (shares the
+    # one Backdrop of the other nodes) or 'none' (no new Backdrop). A Read already inside a Backdrop gets
+    # none unless it was asked for (wanted); another node inside a selected Backdrop is covered by it.
+    if is_read:
+        return 'read' if (not in_backdrop or wanted) else 'none'
+    return 'none' if in_selected_backdrop else 'plain'
+
+
+def node_in_box(rect, box):
+    # True when the centre of a node (x, y, width, height) is inside a Backdrop's box (x, y, width, height).
+    cx = rect[0] + rect[2] / 2.0
+    cy = rect[1] + rect[3] / 2.0
+    return box[0] <= cx <= box[0] + box[2] and box[1] <= cy <= box[1] + box[3]
+
+
+def tidy_units(rects, kinds, wrap):
+    # What Tidy lays out. rects = [(x, y, width, height), ...] of the nodes, kinds = [tidy_kind(...), ...].
+    # Returns [(member indexes, (x, y, width, height)), ...]: the nodes that move together and the space
+    # they take up.
+    #   Wrap off: every node alone, its own box.
+    #   Wrap on: every 'read' alone, with the box of the Backdrop it will get. The 'plain' nodes get one
+    #   shared Backdrop; they move as one block when there are such Reads (so their Backdrop cannot land
+    #   on a Read's), and alone when there are none (so they can still be aligned among themselves).
+    #   'none' nodes are always alone, their own box.
+    def box(indexes):
+        return roomy_rect(min(rects[i][0] for i in indexes), min(rects[i][1] for i in indexes),
+                          max(rects[i][0] + rects[i][2] for i in indexes),
+                          max(rects[i][1] + rects[i][3] for i in indexes))
+
+    count = range(len(rects))
+    if not wrap:
+        return [([i], tuple(rects[i])) for i in count]
+    units = [([i], box([i])) for i in count if kinds[i] == 'read']
+    plain = [i for i in count if kinds[i] == 'plain']
+    if plain and units:
+        units.append((plain, box(plain)))
+    else:
+        units += [([i], tuple(rects[i])) for i in plain]
+    return units + [([i], tuple(rects[i])) for i in count if kinds[i] == 'none']
+
+
+def fit_backdrop(backdrop, nodes):
+    # Resizes a Backdrop to wrap `nodes` with the usual margin (30 px each side, room above for the title).
+    left = min(x.xpos() for x in nodes)
+    top = min(x.ypos() for x in nodes)
+    right = max(x.xpos() + x.screenWidth() for x in nodes)
+    bottom = max(x.ypos() + x.screenHeight() for x in nodes)
+    backdrop.setXYpos(left - 30, top - 70)
+    backdrop['bdwidth'].setValue(right - left + 60)
+    backdrop['bdheight'].setValue(bottom - top + 100)
+
+
 @undoable('Tidy nodes')
 def tidy():
     # Tidies the selected nodes, whatever they are: align them on a row and / or a column, space
     # them at an exact spacing, keep them from overlapping, and optionally put a Backdrop behind them.
+    # A selected Backdrop stands for the nodes inside it: they are tidied and it is resized to fit them.
+    # Only the tidied nodes are considered: other Backdrops in the graph are left alone and ignored.
+    everything = nuke.allNodes()
+    backdrops = [x for x in everything if x.Class() == 'BackdropNode']
+    chosen = [x for x in nuke.selectedNodes() if x.Class() == 'BackdropNode']
+
+    def box_of(x):
+        return (x.xpos(), x.ypos(), x['bdwidth'].value(), x['bdheight'].value())
+
+    def rect_of(x):
+        return (x.xpos(), x.ypos(), x.screenWidth(), x.screenHeight())
+
     nodes = [x for x in nuke.selectedNodes() if x.Class() != 'BackdropNode']
+    names = set(x.fullName() for x in nodes)
+    home = {}               # fullName of a tidied node -> the selected Backdrop it is in
+    for back in chosen:
+        for x in everything:
+            if x.Class() == 'BackdropNode':
+                continue
+            if node_in_box(rect_of(x), box_of(back)):
+                if x.fullName() not in names:
+                    nodes.append(x)
+                    names.add(x.fullName())
+                home.setdefault(x.fullName(), back)
     if not nodes:
         nuke.message('No nodes selected.')
         return
@@ -1273,29 +1351,82 @@ def tidy():
     wrap = nuke.Boolean_Knob('wrap', 'Wrap in Backdrop')
     wrap.setValue(False)
     wrap.setFlag(nuke.STARTLINE)
+    wrap.setTooltip('Each Read gets a Backdrop of its own. Backdrops are laid out so they never overlap: the '
+                    'spacing is worked out from the size of the Backdrops, not of the nodes.')
+    by_version = nuke.Boolean_Knob('byVersion', 'Name Read backdrops by version')
+    by_version.setValue(True)
+    by_version.setTooltip('On: a Read\'s Backdrop is named after the version in its file path (v003), or after '
+                          'the Read when the path has none. Off: it takes the name typed in Backdrop label.')
     label = nuke.String_Knob('backdropLabel', 'Backdrop label', 'Tidy')
-    rects = [(x.xpos(), x.ypos(), x.screenWidth(), x.screenHeight()) for x in nodes]
+    rects = [rect_of(x) for x in nodes]
+    reads = [x.Class() == 'Read' for x in nodes]
+    # A Read that is already inside a Backdrop gets no new one unless it is asked for here.
+    sitting = [i for i in range(len(nodes)) if reads[i] and any(node_in_box(rects[i], box_of(b)) for b in backdrops)]
+    ask = nuke.Boolean_Knob('readBackdrop', 'Add a separate Backdrop to Read nodes already in a Backdrop')
+    ask.setValue(False)
+    ask.setFlag(nuke.STARTLINE)
+    pick = nuke.Boolean_Knob('readPick', 'Select only particular Read nodes')
+    pick.setValue(False)
+    pick.setFlag(nuke.STARTLINE)
+    picks = {}
+    for i in sitting:
+        picks[i] = nuke.Boolean_Knob('readPick%d' % i, nodes[i].name())
+        picks[i].setValue(True)
+        picks[i].setFlag(nuke.STARTLINE)
+    extra = [ask, pick] + [picks[i] for i in sitting]
+    extra_names = [k.name() for k in extra]
 
-    def place(placed):
-        for node, (x, y) in zip(nodes, placed):
-            node.setXYpos(int(round(x)), int(round(y)))
+    def wanted(i):
+        return ask.value() and (not pick.value() or picks[i].value())
+
+    def kinds():
+        return [tidy_kind(reads[i], i in picks, nodes[i].fullName() in home, i in picks and wanted(i))
+                for i in range(len(nodes))]
+
+    def layout():
+        # The nodes laid out again from where they started. With Wrap on, what is spaced and kept from
+        # overlapping is the Backdrop each unit will get, and the nodes move with their Backdrop.
+        units = tidy_units(rects, kinds(), wrap.value())
+        placed = tidy_positions([u[1] for u in units], h_align.value(), v_align.value(),
+                                round(h_space.value()), round(v_space.value()), mirror=mirror.value())
+        for (members, rect), (x, y) in zip(units, placed):
+            for i in members:
+                nodes[i].setXYpos(int(round(rects[i][0] + x - rect[0])), int(round(rects[i][1] + y - rect[1])))
+
+    def show():
+        ask.setVisible(bool(sitting))
+        pick.setVisible(bool(sitting) and ask.value())
+        for knob in picks.values():
+            knob.setVisible(ask.value() and pick.value())
 
     class TidyPanel(nukescripts.PythonPanel):
-        # Every change to an align or spacing knob lays the nodes out again from where they started,
-        # so the graph follows the sliders while the dialog is open.
+        # Every change to an align, spacing or wrap knob lays the nodes out again, so the graph follows
+        # the sliders while the dialog is open.
         def knobChanged(self, knob):
-            if knob.name() in ('hAlign', 'vAlign', 'hSpace', 'vSpace', 'mirror'):
-                place(tidy_positions(rects, h_align.value(), v_align.value(),
-                                     round(h_space.value()), round(v_space.value()), mirror=mirror.value()))
+            if knob.name() in ('hAlign', 'vAlign', 'hSpace', 'vSpace', 'mirror', 'wrap') or knob.name() in extra_names:
+                layout()
+                show()
 
     panel = TidyPanel('Tidy %d selected node(s)' % len(nodes))
-    for knob in (h_align, v_align, h_space, v_space, mirror, wrap, label):
+    for knob in (h_align, v_align, h_space, v_space, mirror, wrap, by_version, label):
         panel.addKnob(knob)
+    if sitting:
+        for knob in extra:
+            panel.addKnob(knob)
+        show()
     if not panel.showModalDialog():
-        place([(r[0], r[1]) for r in rects])
+        for node, r in zip(nodes, rects):
+            node.setXYpos(int(round(r[0])), int(round(r[1])))
         return
     if wrap.value():
-        tidy_backdrops(nodes, label.value())
+        layout()        # the Backdrops must not overlap, even when no knob was touched
+        kind = kinds()
+        tidy_backdrops([x for x, k in zip(nodes, kind) if k == 'read'],
+                       [x for x, k in zip(nodes, kind) if k == 'plain'], label.value(), by_version.value())
+    for back in chosen:
+        inside = [x for x in nodes if home.get(x.fullName()) is back]
+        if inside:
+            fit_backdrop(back, inside)
 
 
 _UPDATE_CODE = compile(CALLBACK.replace('OK_COLOR', hex(CONNECT_COLOR)), '<connect update>', 'exec')
