@@ -16,6 +16,9 @@ sid_light_wrap.install_menu()
 import sid_focus_breathing
 sid_focus_breathing.install_menu()
 
+import sid_lens_aberrations
+sid_lens_aberrations.install_menu()
+
 import nuke
 import connect_node
 connect_node.install_render_check()

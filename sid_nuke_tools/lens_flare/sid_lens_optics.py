@@ -373,3 +373,145 @@ def preset(name):
         if pname == name:
             return _scaled_to(rows, focal, fnum)
     raise KeyError(name)
+
+
+# -- Real (non-paraxial) chief-ray tracing for Lens Aberrations ------------------------------------------------
+
+class TraceError(ValueError):
+    """The chief ray cannot be traced through the lens (misses a surface or total internal reflection)."""
+
+
+def _refract(d, normal, n1, n2):
+    """Snell's law in vector form. d and normal are unit 2-vectors (y, z); returns the new unit direction."""
+    cos_i = -(d[0] * normal[0] + d[1] * normal[1])
+    if cos_i < 0:                                   # make the normal face the incoming ray
+        normal = (-normal[0], -normal[1])
+        cos_i = -cos_i
+    eta = n1 / n2
+    k = 1.0 - eta * eta * (1.0 - cos_i * cos_i)
+    if k < 0:
+        raise TraceError("total internal reflection")
+    c = eta * cos_i - math.sqrt(k)
+    return (eta * d[0] + c * normal[0], eta * d[1] + c * normal[1])
+
+
+def _trace_real(lens, y0, theta):
+    """Trace one meridional ray that reaches the first surface's plane at height y0 with field angle theta.
+    Returns the list of (z, y) hit points and the final (position, direction), both as (y, z)."""
+    d = (math.sin(theta), math.cos(theta))
+    p = (y0 - math.tan(theta) * 1.0, lens.z[0] - 1.0)          # (y, z), 1 mm in front of the first surface
+    hits = []
+    for k in range(len(lens.surfaces)):
+        c = lens.c[k]
+        rel = (p[0], p[1] - lens.z[k])                         # relative to the surface vertex
+        pd = rel[0] * d[0] + rel[1] * d[1]
+        b = c * pd - d[1]
+        cc = c * (rel[0] * rel[0] + rel[1] * rel[1]) - 2.0 * rel[1]
+        disc = b * b - c * cc                                  # the surface is c t^2 + 2 b t + cc = 0
+        if disc < 0:
+            raise TraceError("ray misses surface %d" % k)
+        den = b + math.copysign(math.sqrt(disc), b)            # the root nearest the vertex, without cancellation
+        if den == 0:
+            raise TraceError("ray parallel to surface %d" % k)
+        t = -cc / den
+        hy, hz = rel[0] + t * d[0], rel[1] + t * d[1]
+        p = (p[0] + t * d[0], p[1] + t * d[1])
+        norm = math.hypot(c * hy, c * hz - 1.0)
+        normal = (c * hy / norm, (c * hz - 1.0) / norm)
+        d = _refract(d, normal, lens.n_before[k], lens.n_after[k])
+        hits.append((p[1], p[0]))
+    return hits, p, d
+
+
+def chief_height_at_stop(surfaces, theta, wavelength_um):
+    """Height of the aimed chief ray at the stop (should be ~0): used by the tests."""
+    lens = _Lens(surfaces, wavelength_um)
+    y0 = _aim_chief(lens, theta)
+    hits, _p, _d = _trace_real(lens, y0, theta)
+    return hits[lens.stop][1]
+
+
+def _aim_chief(lens, theta):
+    """The start height y0 whose real ray crosses the stop centre (secant, seeded by the paraxial chief ray)."""
+    a, b = lens.to_stop_coeffs()
+    guess = (-b / a) * math.tan(theta)
+
+    def miss(y0):
+        hits, _p, _d = _trace_real(lens, y0, theta)
+        return hits[lens.stop][1]
+    y_a, y_b = guess, guess * 1.001 + 1e-4
+    f_a, f_b = miss(y_a), miss(y_b)
+    for _ in range(60):
+        if abs(f_b) < 1e-10:
+            return y_b
+        if f_b == f_a:
+            break
+        y_a, y_b, f_a = y_b, y_b - f_b * (y_b - y_a) / (f_b - f_a), f_b
+        f_b = miss(y_b)
+    if abs(f_b) > 1e-6:
+        raise TraceError("could not aim the chief ray at theta %.3f" % theta)
+    return y_b
+
+
+def trace_chief(surfaces, theta, wavelength_um, z_image=None):
+    """Chief ray for field angle theta (radians, object at infinity). Returns (image height mm, image-side angle rad)
+    at the green paraxial focus plane (or `z_image`)."""
+    lens = _Lens(surfaces, wavelength_um)
+    z_img = sensor_z(surfaces) if z_image is None else z_image
+    y0 = _aim_chief(lens, theta) if theta != 0.0 else 0.0
+    _hits, p, d = _trace_real(lens, y0, theta)
+    if d[1] <= 0:
+        raise TraceError("the ray does not reach the sensor")
+    height = p[0] + (z_img - p[1]) * d[0] / d[1]
+    return height, math.atan2(d[0], d[1])
+
+
+def field_samples(surfaces, sensor_width_mm, count, aspect=16.0 / 9.0):
+    """Trace `count` field angles from the axis to the corner of a sensor of the given width and aspect.
+    Each sample: r (normalised radius, 1 = the half diagonal), ratio (the ideal f tan(theta) over the real image
+    height: the distortion polynomial 1 + k1 r^2 + k2 r^4 at that r), red / blue (percent size difference against green),
+    nat (cos^4 of the image-side angle, the natural vignetting). Samples whose ray cannot be traced are skipped."""
+    efl = effective_focal_length(surfaces)
+    half_diag = 0.5 * sensor_width_mm * math.sqrt(1.0 + 1.0 / (aspect * aspect))
+    theta_max = math.atan(half_diag / efl)
+    z_img = sensor_z(surfaces)
+    out = []
+    for i in range(1, count + 1):
+        theta = theta_max * i / count
+        try:
+            h_g, ang = trace_chief(surfaces, theta, WAVELENGTHS_UM[1], z_img)
+            h_r, _ = trace_chief(surfaces, theta, WAVELENGTHS_UM[0], z_img)
+            h_b, _ = trace_chief(surfaces, theta, WAVELENGTHS_UM[2], z_img)
+        except TraceError:
+            continue
+        if h_g <= 0:
+            continue
+        out.append({"r": h_g / half_diag, "ratio": efl * math.tan(theta) / h_g,
+                    "red": (h_r / h_g - 1.0) * 100.0, "blue": (h_b / h_g - 1.0) * 100.0, "nat": math.cos(ang) ** 4})
+    return out
+
+
+def _solve2(a11, a12, a22, b1, b2):
+    det = a11 * a22 - a12 * a12
+    if abs(det) < 1e-18:
+        raise TraceError("not enough field samples to fit")
+    return (b1 * a22 - b2 * a12) / det, (a11 * b2 - a12 * b1) / det
+
+
+def fit_aberrations(samples):
+    """Least squares: ratio - 1 = k1 q + k2 q^2 and 1 - nat = v1 q + v2 q^2 (q = r^2); CA = the mean percent over the
+    samples weighted by r (it grows toward the corner). Returns the Lens Aberrations slider names."""
+    if len(samples) < 3:
+        raise TraceError("fewer than 3 field samples could be traced")
+    s = [0.0] * 5
+    for smp in samples:
+        q = smp["r"] ** 2
+        for j in range(1, 5):
+            s[j] += q ** j
+    k1, k2 = _solve2(s[2], s[3], s[4], sum((m["ratio"] - 1.0) * m["r"] ** 2 for m in samples),
+                     sum((m["ratio"] - 1.0) * m["r"] ** 4 for m in samples))
+    v1, v2 = _solve2(s[2], s[3], s[4], sum((1.0 - m["nat"]) * m["r"] ** 2 for m in samples),
+                     sum((1.0 - m["nat"]) * m["r"] ** 4 for m in samples))
+    w = sum(m["r"] for m in samples)
+    return {"distK1": k1, "distK2": k2, "vigV1": v1, "vigV2": v2,
+            "caRed": sum(m["red"] * m["r"] for m in samples) / w, "caBlue": sum(m["blue"] * m["r"] for m in samples) / w}

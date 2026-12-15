@@ -18,6 +18,8 @@ sid_nuke_tools/            the plugin folder (copy this into Nuke)
   connect/                 connect_node.py - Connect node: a live pointer to
                            another node, with Favourites panel
   focus/                   sid_focus_breathing.py - Focus Breathing
+  lens_aberrations/        sid_lens_aberrations.py - Lens Aberrations (needs
+                           sid_lens_optics.py from lens_flare/)
 docs/                      design specs and plans
 
 Install
@@ -274,6 +276,27 @@ Line elements (Streak, Spike Ball, Shimmer, Sparkle, Glint)
   not vanish. Multi-Streak: up to 8 streaks (Streak Count with + / -
   buttons), each slot with its own settings and offset. Shimmer has a
   Speed for the flicker.
+
+Lens Aberrations (sid_lens_aberrations.py)
+------------------------------------------
+Adds the flaws of a real lens to a clean image. Inputs: Source, Mask, and a
+Depth input that appears when Focus Shift takes its distance from Depth.
+Every new amount defaults to 0, so a fresh node passes the image through.
+
+- Source: Manual (set every slider), Lens Preset (three lenses, the values
+  are filled in and greyed; Bake to Manual unlocks them) or Traced Lens
+  (a prescription is traced through the glass and the sliders are fitted;
+  Custom takes your own table, a bad table shows a message and changes
+  nothing).
+- Distortion, Chromatic Aberration (lateral, plus Longitudinal CA as a red
+  and blue blur), Vignette, Overscan and Mix.
+- Focus tab: Spherical Aberration (glow round a sharp core), Field Curvature
+  (blur growing to the corners), Focus Shift (Fixed distances, or from a Depth
+  input: the depth value is read from the red channel) and Max Blur.
+- Coma and Diffraction tab: Coma (a tail pointing away from the centre) and
+  Diffraction softness from F-number and sensor width.
+- Output shows Result, Distortion Map, CA Difference, Vignette Matte or Blur
+  Map.
 
 Focus Breathing (sid_focus_breathing.py)
 ----------------------------------------
