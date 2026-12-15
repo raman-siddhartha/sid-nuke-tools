@@ -1294,6 +1294,44 @@ def tidy_units(rects, kinds, wrap):
     return units + [([i], tuple(rects[i])) for i in count if kinds[i] == 'none']
 
 
+def tidy_layout(rects, kinds, groups, wrap, h_align='Off', v_align='Off', h_space=0, v_space=0, mirror='Off'):
+    # The whole layout of Tidy, with no Nuke in it: the new (x, y) of every node, in the order of rects.
+    # groups = [[node indexes], ...] are the contents of the selected Backdrops. The nodes of a group are
+    # tidied among themselves, each group on its own, so a node never leaves its group. The groups (each
+    # as the box its Backdrop will have once fitted to it) are then aligned and spaced as units, together
+    # with the nodes that are in no group; a group moves with its nodes unchanged.
+    # With no groups this is the plain layout of the nodes.
+    def lay(indexes):
+        units = tidy_units([rects[i] for i in indexes], [kinds[i] for i in indexes], wrap)
+        placed = tidy_positions([u[1] for u in units], h_align, v_align, h_space, v_space, mirror=mirror)
+        out = {}
+        for (members, rect), (x, y) in zip(units, placed):
+            for m in members:
+                out[indexes[m]] = (rects[indexes[m]][0] + x - rect[0], rects[indexes[m]][1] + y - rect[1])
+        return out
+
+    pos = {}
+    units = []
+    for group in groups:
+        pos.update(lay(group))
+        left = min(pos[i][0] for i in group)
+        top = min(pos[i][1] for i in group)
+        right = max(pos[i][0] + rects[i][2] for i in group)
+        bottom = max(pos[i][1] + rects[i][3] for i in group)
+        units.append((list(group), (left - 30, top - 70, right - left + 60, bottom - top + 100)))
+    grouped = set(i for group in groups for i in group)
+    loose = [i for i in range(len(rects)) if i not in grouped]
+    for members, rect in tidy_units([rects[i] for i in loose], [kinds[i] for i in loose], wrap):
+        units.append(([loose[m] for m in members], rect))
+    for i in loose:
+        pos[i] = (rects[i][0], rects[i][1])
+    placed = tidy_positions([u[1] for u in units], h_align, v_align, h_space, v_space, mirror=mirror)
+    for (members, rect), (x, y) in zip(units, placed):
+        for i in members:
+            pos[i] = (pos[i][0] + x - rect[0], pos[i][1] + y - rect[1])
+    return [pos[i] for i in range(len(rects))]
+
+
 def fit_backdrop(backdrop, nodes):
     # Resizes a Backdrop to wrap `nodes` with the usual margin (30 px each side, room above for the title).
     left = min(x.xpos() for x in nodes)
@@ -1353,21 +1391,25 @@ def tidy():
     wrap.setFlag(nuke.STARTLINE)
     wrap.setTooltip('Each Read gets a Backdrop of its own. Backdrops are laid out so they never overlap: the '
                     'spacing is worked out from the size of the Backdrops, not of the nodes.')
-    by_version = nuke.Boolean_Knob('byVersion', 'Name Read backdrops by version')
+    by_version = nuke.Boolean_Knob('byVersion', 'Name by version')
     by_version.setValue(True)
+    by_version.setFlag(nuke.STARTLINE)
     by_version.setTooltip('On: a Read\'s Backdrop is named after the version in its file path (v003), or after '
-                          'the Read when the path has none. Off: it takes the name typed in Backdrop label.')
-    label = nuke.String_Knob('backdropLabel', 'Backdrop label', 'Tidy')
+                          'the Read when the path has none. Off: it takes the name typed in Label.')
+    label = nuke.String_Knob('backdropLabel', 'Label', 'Tidy')
+    label.setFlag(nuke.STARTLINE)
     rects = [rect_of(x) for x in nodes]
     reads = [x.Class() == 'Read' for x in nodes]
     # A Read that is already inside a Backdrop gets no new one unless it is asked for here.
     sitting = [i for i in range(len(nodes)) if reads[i] and any(node_in_box(rects[i], box_of(b)) for b in backdrops)]
-    ask = nuke.Boolean_Knob('readBackdrop', 'Add a separate Backdrop to Read nodes already in a Backdrop')
+    ask = nuke.Boolean_Knob('readBackdrop', 'Reads already in a Backdrop')
     ask.setValue(False)
     ask.setFlag(nuke.STARTLINE)
-    pick = nuke.Boolean_Knob('readPick', 'Select only particular Read nodes')
+    ask.setTooltip('A Read already inside a Backdrop gets no new one. Tick this to give them one each.')
+    pick = nuke.Boolean_Knob('readPick', 'Choose Reads')
     pick.setValue(False)
     pick.setFlag(nuke.STARTLINE)
+    pick.setTooltip('Pick which of those Reads get a Backdrop. Off: all of them do.')
     picks = {}
     for i in sitting:
         picks[i] = nuke.Boolean_Knob('readPick%d' % i, nodes[i].name())
@@ -1383,21 +1425,28 @@ def tidy():
         return [tidy_kind(reads[i], i in picks, nodes[i].fullName() in home, i in picks and wanted(i))
                 for i in range(len(nodes))]
 
+    # The contents of each selected Backdrop (nodes in two of them stay with the first).
+    held = [(back, [i for i, x in enumerate(nodes) if home.get(x.fullName()) is back]) for back in chosen]
+    held = [(back, group) for back, group in held if group]
+    groups = [group for _, group in held]
+
     def layout():
         # The nodes laid out again from where they started. With Wrap on, what is spaced and kept from
         # overlapping is the Backdrop each unit will get, and the nodes move with their Backdrop.
-        units = tidy_units(rects, kinds(), wrap.value())
-        placed = tidy_positions([u[1] for u in units], h_align.value(), v_align.value(),
-                                round(h_space.value()), round(v_space.value()), mirror=mirror.value())
-        for (members, rect), (x, y) in zip(units, placed):
-            for i in members:
-                nodes[i].setXYpos(int(round(rects[i][0] + x - rect[0])), int(round(rects[i][1] + y - rect[1])))
+        placed = tidy_layout(rects, kinds(), groups, wrap.value(), h_align.value(), v_align.value(),
+                             round(h_space.value()), round(v_space.value()), mirror.value())
+        for node, (x, y) in zip(nodes, placed):
+            node.setXYpos(int(round(x)), int(round(y)))
 
     def show():
-        ask.setVisible(bool(sitting))
-        pick.setVisible(bool(sitting) and ask.value())
+        # The Backdrop options show only while Wrap in Backdrop is ticked, each one under the one before.
+        on = wrap.value()
+        by_version.setVisible(on)
+        label.setVisible(on)
+        ask.setVisible(on and bool(sitting))
+        pick.setVisible(on and bool(sitting) and ask.value())
         for knob in picks.values():
-            knob.setVisible(ask.value() and pick.value())
+            knob.setVisible(on and ask.value() and pick.value())
 
     class TidyPanel(nukescripts.PythonPanel):
         # Every change to an align, spacing or wrap knob lays the nodes out again, so the graph follows
@@ -1410,10 +1459,9 @@ def tidy():
     panel = TidyPanel('Tidy %d selected node(s)' % len(nodes))
     for knob in (h_align, v_align, h_space, v_space, mirror, wrap, by_version, label):
         panel.addKnob(knob)
-    if sitting:
-        for knob in extra:
-            panel.addKnob(knob)
-        show()
+    for knob in extra:
+        panel.addKnob(knob)
+    show()
     if not panel.showModalDialog():
         for node, r in zip(nodes, rects):
             node.setXYpos(int(round(r[0])), int(round(r[1])))
@@ -1423,10 +1471,8 @@ def tidy():
         kind = kinds()
         tidy_backdrops([x for x, k in zip(nodes, kind) if k == 'read'],
                        [x for x, k in zip(nodes, kind) if k == 'plain'], label.value(), by_version.value())
-    for back in chosen:
-        inside = [x for x in nodes if home.get(x.fullName()) is back]
-        if inside:
-            fit_backdrop(back, inside)
+    for back, group in held:
+        fit_backdrop(back, [nodes[i] for i in group])
 
 
 _UPDATE_CODE = compile(CALLBACK.replace('OK_COLOR', hex(CONNECT_COLOR)), '<connect update>', 'exec')
