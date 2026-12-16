@@ -26,20 +26,41 @@ TIDY_GAP = 20                # least space left between tidied nodes, in graph u
 # ok is False when nothing is connected or a dummy in the chain leads nowhere.
 # Kept as one self-contained function so it also works inside node callbacks.
 DESCRIBE = """
-def up_of(node):
-    # The node wired to input 0, or None. Nuke can keep reporting a node that was deleted as an
-    # input, and touching it raises ValueError, so a dead one counts as no input.
-    up = node.input(0)
-    if up is None:
+def live(node):
+    # The node, or None when it is None or has been deleted. Nuke can keep reporting a deleted node
+    # (as an input, from toNode, in allNodes) and touching it raises ValueError or RuntimeError.
+    if node is None:
         return None
     try:
-        up.fullName()
-    except ValueError:
+        node.fullName()
+    except (ValueError, RuntimeError):
         return None
-    return up
+    return node
+
+
+def up_of(node):
+    # The node wired to input 0, or None (a deleted one counts as no input).
+    return live(node.input(0))
+
+
+def parent_gap(node):
+    # What is wrong with a child's wire, or '' when it is right (or the node is not a child). A child must
+    # be wired to the parent or dummy that has its UUID: nothing, another node, or a parent of another
+    # script (a node pasted from another script finds no parent here) leaves it broken.
+    if 'connectRole' not in node.knobs() or node['connectRole'].value() != 'child':
+        return ''
+    up = up_of(node)
+    if up is None:
+        return 'Parent not found (not connected)'
+    if 'connectUUID' not in up.knobs() or up['connectUUID'].value() != node['connectUUID'].value():
+        return 'Parent not found (wired to ' + up.name() + ')'
+    return ''
 
 
 def describe(node):
+    gap = parent_gap(node)
+    if gap:
+        return gap, False
     via = []
     src = up_of(node)
     while src is not None and 'connectNode' in src.knobs():
@@ -87,6 +108,7 @@ me = n.fullName()
 
 
 def parent_type(x):
+    x = live(x)
     return x is not None and x.fullName() != me and 'connectUUID' in x.knobs() \\
         and x['connectRole'].value() != 'child'
 
@@ -99,20 +121,22 @@ if role == 'child':
         if uid != cur['connectUUID'].value():
             n['connectUUID'].setValue(cur['connectUUID'].value())
     else:
-        p = nuke.toNode(name) if name else None
+        p = live(nuke.toNode(name)) if name else None
         if parent_type(p) and p['connectUUID'].value() == uid:
             target = p
         elif uid and k in ('', 'inputChange', 'connectNode', 'connectUUID', 'connectRole'):
-            for x in nuke.allNodes():
-                if parent_type(x) and x['connectUUID'].value() == uid:
-                    target = x
-                    break
+            try:
+                import connect_node
+                found = [x for x in connect_node.connects_with_uuid(n, uid) if parent_type(x)]
+            except ImportError:
+                found = []
+            target = found[0] if found else None
     if target is not None and (cur is None or cur.fullName() != target.fullName()):
         n.setInput(0, target)
     if target is not None and name != target.name():
         n['connectNode'].setValue(target.name())
 else:
-    target = nuke.toNode(name) if name else None
+    target = live(nuke.toNode(name)) if name else None
     if k == 'inputChange' and cur is not None and cur.fullName() != me \
             and cur.name().rstrip('0123456789') == name.rstrip('0123456789'):
         target = cur
@@ -271,7 +295,7 @@ def undoable(name):
 def all_connects(group=None):
     # The Connect nodes of one graph level: the root, or the Group that holds a given node.
     nodes = nuke.allNodes(group=group) if group is not None else nuke.allNodes()
-    return [x for x in nodes if 'connectNode' in x.knobs()]
+    return [x for x in nodes if live(x) is not None and 'connectNode' in x.knobs()]
 
 
 def group_of(node):
@@ -365,6 +389,13 @@ def node_label(is_dot, dummy=False):
     # The live label on the node. A Dot has no name line, so its title goes into the label.
     label = LABEL.replace('Connected to', 'Dummy to') if dummy else LABEL
     return '[value connectTitle]\n' + label if is_dot else label
+
+
+BROKEN_LABEL = '<b>PARENT NOT FOUND</b>'
+
+
+def broken_label(is_dot):
+    return '[value connectTitle]\n' + BROKEN_LABEL if is_dot else BROKEN_LABEL
 
 
 def title_of(node):
@@ -498,8 +529,8 @@ def settle_parent(node):
     node['connectChecked'].setValue('1')
     mine = node['connectUUID'].value()
     owners, waiting = [], []
-    for x in all_connects(group_of(node)):
-        if x.fullName() == node.fullName() or uuid_of(x) != mine:
+    for x in connects_with_uuid(node, mine):
+        if x.fullName() == node.fullName():
             continue
         if not is_child_node(x):
             owners.append(x)
@@ -1539,88 +1570,162 @@ def tidy():
 _UPDATE_CODE = compile(CALLBACK.replace('OK_COLOR', hex(CONNECT_COLOR)), '<connect update>', 'exec')
 
 
-class _AsNode(object):
-    # The nuke module as the node's callback code sees it when it is run for `node` outside a Nuke
-    # callback: thisNode() is that node and no knob is changing. Everything else is Nuke's own.
-    def __init__(self, node):
-        self._node = node
-
-    def thisNode(self):
-        return self._node
-
-    def thisKnob(self):
-        raise ValueError('no knob is changing')
-
-    def __getattr__(self, name):
-        return getattr(nuke, name)
-
-
-def on_update(node=None):
-    # Called by a Connect node's updateUI (node is None: nuke.thisNode()) or by after_create, until the
-    # node has been settled: the node does what its callback does for any change (wire to its source or
-    # parent, take its children, show its state), then the marker is set so this is not called again for
-    # this copy of the node. The code is compiled once, here, not on every UI event.
-    if node is None:
-        node = nuke.thisNode()
-        module = nuke
-    else:
-        module = _AsNode(node)
-    exec(_UPDATE_CODE, {'nuke': module})
+def on_update():
+    # Called by an older Connect node's own updateUI until the node has been settled: the node does what its
+    # callback does for any change (wire to its source or parent, take its children, show its state), then the
+    # marker is set so this is not called again for this copy of the node. The code is compiled once, here.
+    node = nuke.thisNode()
+    exec(_UPDATE_CODE, {'nuke': nuke})
     ensure_ids(node)
     if not node['connectChecked'].value():
         node['connectChecked'].setValue('1')
 
 
-def _settle_created(node):
-    # Runs once the paste or load that made the node has finished (its name, wire and knobs are final).
-    try:
-        node.fullName()
-    except ValueError:
-        return      # the node is already gone (undone, deleted)
+def _parent_like(x, me=None):
+    # A live Connect that can be a child's parent: a parent or dummy (not a child), and not `me`.
+    x = live(x)
+    return x is not None and x.fullName() != me and 'connectUUID' in x.knobs() and 'connectRole' in x.knobs() \
+        and x['connectRole'].value() != 'child'
+
+
+def connects_with_uuid(node, uid):
+    # The Connect nodes of node's graph level that carry this UUID, found with TCL so that no Python object is
+    # made for the nodes that do not (a whole-graph allNodes would make one for every node in the script).
+    group = group_of(node)
+    script = ('set r {}; foreach n [nodes] {if {[lsearch [knobs $n] connectUUID] >= 0 && '
+              '[value $n.connectUUID] eq {%s}} {lappend r [value $n.name]}}; set r' % uid)
+    if group is not None and group.Class() != 'Root':
+        with group:
+            return [x for x in (nuke.toNode(name) for name in nuke.tcl(script).split()) if live(x) is not None]
+    return [x for x in (nuke.toNode(name) for name in nuke.tcl(script).split()) if live(x) is not None]
+
+
+def heal(node):
+    # Puts one Connect node right after it was created (a paste, a load, an undo): wired to its source
+    # (parent / dummy) or to its parent (child). It reads only the node's saved knobs and the graph, never
+    # a marker of its own, so it is safe to run again and again, and it works on a node made by any version.
+    # A node that is already right costs a few knob reads and no search of the graph.
+    # Returns False when the node is still being restored (its identity knobs are not all there yet).
+    if live(node) is None:
+        return True
     have = node.knobs()
-    if 'connectRole' not in have or 'connectUUID' not in have:
-        return
-    if 'connectChecked' in have and node['connectChecked'].value():
-        return
-    try:
-        on_update(node)
-    except Exception:
-        import traceback
-        traceback.print_exc()
+    if 'connectNode' not in have:
+        return True                                 # not a Connect node
+    if 'connectUUID' not in have or 'connectRole' not in have:
+        return False
+    me = node.fullName()
+    uid, name = node['connectUUID'].value(), node['connectNode'].value()
+    cur = up_of(node)
+    if node['connectRole'].value() == 'child':
+        target = cur if _parent_like(cur, me) else None
+        if target is None:
+            named = live(nuke.toNode(name)) if name else None
+            if _parent_like(named, me) and uuid_of(named) == uid:
+                target = named
+            elif uid:
+                target = next((x for x in connects_with_uuid(node, uid) if _parent_like(x, me)), None)
+        if target is not None:
+            if uid != uuid_of(target):
+                node['connectUUID'].setValue(uuid_of(target))
+            if cur is None or cur.fullName() != target.fullName():
+                node.setInput(0, target)
+            if name != target.name():
+                node['connectNode'].setValue(target.name())
+    else:
+        same = [x for x in connects_with_uuid(node, uid) if x.fullName() != me] if uid else []
+        owners = [x for x in same if not is_child_node(x)]
+        if owners:
+            demote(node, owners[0])                 # a copy of a parent pasted in the same graph
+        else:
+            source = live(nuke.toNode(name)) if name else None
+            if cur is None and source is not None and source.fullName() != me:
+                node.setInput(0, source)
+            elif cur is not None and name != cur.name():
+                node['connectNode'].setValue(cur.name())    # the source was renamed: the name follows the wire
+            for x in same:                          # children that were waiting for this parent
+                if is_child_node(x) and up_of(x) is None:
+                    _rewire(x, node)
+    if 'connectChecked' in node.knobs() and not node['connectChecked'].value():
+        node['connectChecked'].setValue('1')
+    refresh_display(node, CONNECT_COLOR)
+    refresh_below(node)
+    return True
+
+
+_pending = []       # Connect-capable nodes (NoOp, Dot) created and not settled yet
+_tries = {}         # full name -> how often settle_pending found it half restored
+
+
+def settle_pending():
+    # Runs after a paste or load has finished (see after_create) and again on later UI events and knob
+    # changes while a node is still waiting. Parents first, so a pasted pair is settled in the right order.
+    todo = [x for x in _pending if live(x) is not None]
+    del _pending[:]
+    todo.sort(key=lambda x: 'connectRole' in x.knobs() and x['connectRole'].value() == 'child')
+    for node in todo:
+        try:
+            done = heal(node)
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            done = True
+        key = node.fullName() if live(node) is not None else ''
+        if done or _tries.get(key, 0) >= 20:
+            _tries.pop(key, None)
+        else:
+            _tries[key] = _tries.get(key, 0) + 1
+            _pending.append(node)
+
+
+def _poke(*_args):
+    # Global updateUI / knobChanged: costs one list test unless a node is waiting.
+    if _pending:
+        settle_pending()
 
 
 def after_create(node):
-    # The node's onCreate. A pasted node gets no knob events, so nothing would wire a copied child until
-    # its panel was opened; this wires it as soon as the paste is done. Only in the interface: a script
-    # loaded in a terminal keeps the wires it was saved with.
+    # Global onCreate of every NoOp and Dot (see install_create_hook). Whether it is a Connect node is not
+    # asked here: a pasted node may not have its knobs yet. It is queued, and settled once the paste is done
+    # (deferred), which finds the plain ones and drops them. Only in the interface: a script loaded in a
+    # terminal keeps the wires it was saved with.
     if nuke.GUI:
-        nuke.executeDeferred(_settle_created, (node,))
+        if node not in _pending:
+            _pending.append(node)
+        nuke.executeDeferred(settle_pending)
 
 
 def _created_anywhere():
-    # Global onCreate (see install_create_hook): the same as a Connect node's own onCreate, for nodes
-    # that do not carry it (made before it existed, or copied from such a node).
-    n = nuke.thisNode()
-    have = n.knobs()
-    if 'connectRole' in have and 'connectUUID' in have and 'connectNode' in have:
-        after_create(n)
+    after_create(nuke.thisNode())
 
 
 _create_hook_installed = False
 
 
 def install_create_hook():
-    # Menu: wires a pasted Connect node whatever version it was made with, so no node needs updating.
+    # Menu: settles every pasted Connect node whatever version it was made with, so no node needs updating.
+    # onUserCreate, not onCreate: it fires for a node the user makes (a paste included) and not for the nodes
+    # a tool builds inside its own Group, so no other tool pays for it. Three triggers settle a waiting node:
+    # the deferred call after the create, the next UI update and the next knob change.
     global _create_hook_installed
     if not _create_hook_installed:
-        nuke.addOnCreate(_created_anywhere, nodeClass='NoOp')
-        nuke.addOnCreate(_created_anywhere, nodeClass='Dot')
+        for node_class in ('NoOp', 'Dot'):
+            nuke.addOnUserCreate(_created_anywhere, nodeClass=node_class)
+        nuke.addUpdateUI(_poke)
+        nuke.addKnobChanged(_poke)
         _create_hook_installed = True
 
 
 def refresh_display(n, ok_color):
     # The info line, tile colour and remembered source of one Connect node. Writes only what changed.
     info, ok = describe(n)
+    is_dot = n.Class() == 'Dot'
+    current = n['label'].value()
+    if parent_gap(n):
+        # The label shows the wire, so it would say "Connected to ..." for a child wired to the wrong node.
+        if current != broken_label(is_dot) and current in [node_label(is_dot, dummy) for dummy in (False, True)]:
+            n['label'].setValue(broken_label(is_dot))
+    elif current == broken_label(is_dot):
+        n['label'].setValue(node_label(is_dot))
     color = 0xFF000000 if not ok else tint_color(n, role_color(n, ok_color))
     src = real_source(n)
     if src is not None and 'connectSource' in n.knobs() and n['connectSource'].value() != src.name():
@@ -1638,7 +1743,7 @@ def refresh_below(node):
     todo = [node]
     while todo:
         for x in todo.pop().dependent(nuke.INPUTS | nuke.HIDDEN_INPUTS, False):
-            if x.fullName() in seen or 'connectNode' not in x.knobs():
+            if live(x) is None or x.fullName() in seen or 'connectNode' not in x.knobs():
                 continue
             seen.add(x.fullName())
             refresh_display(x, CONNECT_COLOR)
@@ -2193,7 +2298,7 @@ def every_connect():
     # Every Connect node of the script, in the root and inside Groups. A node needs all three identity
     # knobs, so a node of another tool that has a knob of the same name is left alone.
     return [x for x in nuke.allNodes(recurseGroups=True)
-            if all(k in x.knobs() for k in ('connectNode', 'connectUUID', 'connectRole'))]
+            if live(x) is not None and all(k in x.knobs() for k in ('connectNode', 'connectUUID', 'connectRole'))]
 
 
 def check_all_connects():
