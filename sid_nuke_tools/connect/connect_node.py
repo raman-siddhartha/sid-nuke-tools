@@ -1539,7 +1539,7 @@ def tidy():
             knob.setVisible(on and ask.value() and pick.value())
         try:
             fit_dialog()
-            nuke.executeDeferred(fit_dialog)    # again once the dialog has laid out the knobs
+            defer(fit_dialog)           # again once the dialog has laid out the knobs
         except Exception:
             pass
 
@@ -1653,7 +1653,21 @@ def heal(node):
 
 
 _pending = []       # Connect-capable nodes (NoOp, Dot) created and not settled yet
-_tries = {}         # full name -> how often settle_pending found it half restored
+_tries = {}         # full name -> how many times settle_pending has looked at it
+
+
+def defer(func):
+    # Runs func once Nuke is idle again, whichever way this Nuke offers that. When it offers none, nothing
+    # is lost: settle_pending also runs on the next UI update and the next knob change.
+    for name in ('executeDeferred', 'executeInMainThread'):
+        call = getattr(nuke, name, None)
+        if call is not None:
+            try:
+                call(func)
+                return True
+            except Exception:
+                pass
+    return False
 
 
 def settle_pending():
@@ -1669,12 +1683,18 @@ def settle_pending():
             import traceback
             traceback.print_exc()
             done = True
-        key = node.fullName() if live(node) is not None else ''
-        if done or _tries.get(key, 0) >= 20:
-            _tries.pop(key, None)
-        else:
-            _tries[key] = _tries.get(key, 0) + 1
+        if live(node) is None:
+            continue
+        key = node.fullName()
+        _tries[key] = _tries.get(key, 0) + 1
+        # A Connect node is looked at twice, the second time on a later event: a paste can still wire it to
+        # the selected node after the first look. A half restored one is looked at up to 20 times. A plain
+        # node is done at once.
+        limit = 20 if not done else 2 if 'connectNode' in node.knobs() else 1
+        if _tries[key] < limit:
             _pending.append(node)
+        else:
+            _tries.pop(key, None)
 
 
 def _poke(*_args):
@@ -1691,7 +1711,7 @@ def after_create(node):
     if nuke.GUI:
         if node not in _pending:
             _pending.append(node)
-        nuke.executeDeferred(settle_pending)
+        defer(settle_pending)
 
 
 def _created_anywhere():
